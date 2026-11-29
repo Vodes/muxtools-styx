@@ -8,13 +8,14 @@ and for callers that want to review all collisions before starting a batch.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from muxtools import warn
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
-from .matching import EpisodeKey, _index_episode_paths, format_episode, match_episode_paths, parse_episode_key, scan_media_files
+from .matching import EpisodeKey, _index_episode_paths, format_episode, match_episode_paths, parse_episode_key, parse_filename, scan_media_files
+from .plan import MuxPlan
 
 if TYPE_CHECKING:
     from muxtools import ParsedFile
@@ -30,31 +31,38 @@ class BatchValidationError(RuntimeError):
         super().__init__(preflight.error_message())
 
 
-@dataclass(frozen=True, slots=True)
-class BatchMatch:
+class BatchMatch(BaseModel):
     """One accepted target and optional donor input."""
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     episode: EpisodeKey
     target: Path
     donor: Path | None = None
 
-    def to_dict(self) -> dict[str, object]:
-        return {"episode": self.episode.to_dict(), "target": str(self.target), "donor": None if self.donor is None else str(self.donor)}
+    @field_serializer("episode", when_used="json")
+    def _serialize_episode(self, episode: EpisodeKey) -> dict[str, int | str | None]:
+        return episode.to_dict()
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
 
 
-@dataclass(frozen=True, slots=True)
-class BatchPreflight:
+class BatchPreflight(BaseModel):
     """All match and safety diagnostics collected before muxing starts."""
+
+    model_config = ConfigDict(frozen=True)
 
     matches: tuple[BatchMatch, ...] = ()
     unmatched_targets: tuple[Path, ...] = ()
     unused_donors: tuple[Path, ...] = ()
-    ambiguous_targets: dict[str, tuple[Path, ...]] = field(default_factory=dict)
-    ambiguous_donors: dict[str, tuple[Path, ...]] = field(default_factory=dict)
+    ambiguous_targets: dict[str, tuple[Path, ...]] = Field(default_factory=dict)
+    ambiguous_donors: dict[str, tuple[Path, ...]] = Field(default_factory=dict)
     skipped: tuple[Path, ...] = ()
     outputs: tuple[Path, ...] = ()
     output_collisions: tuple[Path, ...] = ()
     parse_failures: tuple[Path, ...] = ()
+    plans: tuple[MuxPlan, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -82,28 +90,19 @@ class BatchPreflight:
             problems.append(f"output collisions: {', '.join(str(path) for path in self.output_collisions)}")
         return "; ".join(problems) or "batch preflight failed"
 
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "matches": [match.to_dict() for match in self.matches],
-            "unmatched_targets": [str(path) for path in self.unmatched_targets],
-            "unused_donors": [str(path) for path in self.unused_donors],
-            "ambiguous_targets": {key: [str(path) for path in paths] for key, paths in self.ambiguous_targets.items()},
-            "ambiguous_donors": {key: [str(path) for path in paths] for key, paths in self.ambiguous_donors.items()},
-            "skipped": [str(path) for path in self.skipped],
-            "outputs": [str(path) for path in self.outputs],
-            "output_collisions": [str(path) for path in self.output_collisions],
-            "parse_failures": [str(path) for path in self.parse_failures],
-        }
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
 
 
-@dataclass(frozen=True, slots=True)
-class BatchResult:
+class BatchResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     outputs: tuple[Path, ...] = ()
     skipped: tuple[Path, ...] = ()
-    preflight: BatchPreflight | None = None
+    preflight: BatchPreflight | None = Field(default=None, exclude=True)
 
-    def to_dict(self) -> dict[str, object]:
-        return {"outputs": [str(path) for path in self.outputs], "skipped": [str(path) for path in self.skipped]}
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
 
 
 def _as_tuple_map(value: dict[str, list[Path]]) -> dict[str, tuple[Path, ...]]:
@@ -136,7 +135,7 @@ def _discover_batch(
         target_index, unknown_targets = _index_episode_paths(targets)
         parse_failures = tuple(unknown_targets)
         ambiguous_targets = {key.label(): tuple(paths) for key, paths in target_index.items() if len(paths) > 1}
-        matches = tuple(BatchMatch(key, paths[0]) for key, paths in target_index.items() if len(paths) == 1)
+        matches = tuple(BatchMatch(episode=key, target=paths[0]) for key, paths in target_index.items() if len(paths) == 1)
         unmatched_targets = parse_failures
         ambiguous_donors: dict[str, tuple[Path, ...]] = {}
         unused_donors: tuple[Path, ...] = ()
@@ -144,7 +143,7 @@ def _discover_batch(
         pairs, unused_donor, unmatched_target, ambiguous_donor, ambiguous_target = match_episode_paths(
             donors, targets, episode_offset, donor_season=donor_season
         )
-        matches = tuple(BatchMatch(pair.episode, pair.target, pair.donor) for pair in pairs)
+        matches = tuple(BatchMatch(episode=pair.episode, target=pair.target, donor=pair.donor) for pair in pairs)
         unmatched_targets = tuple(unmatched_target)
         unused_donors = tuple(unused_donor)
         ambiguous_targets = _as_tuple_map(ambiguous_target)
@@ -169,6 +168,7 @@ def _check_output_collisions(
     *,
     overwrite: bool,
     options: MuxOptions | None = None,
+    allow_in_place: bool = False,
 ) -> tuple[Path, ...]:
     from .mux import can_edit_in_place
 
@@ -178,10 +178,9 @@ def _check_output_collisions(
         resolved = output.expanduser().resolve()
         target_resolved = match.target.expanduser().resolve()
         donor_resolved = match.donor.expanduser().resolve() if match.donor is not None else None
-        in_place = (
-            options is not None
-            and match.target.suffix.casefold() == ".mkv"
-            and can_edit_in_place(options, match.donor, output, match.target, allow_implicit_in_place=False)
+        in_place = match.target.suffix.casefold() == ".mkv" and (
+            (allow_in_place and match.donor is None and resolved == target_resolved)
+            or (options is not None and can_edit_in_place(options, match.donor, output, match.target, allow_implicit_in_place=False))
         )
         hits_donor = donor_resolved is not None and resolved == donor_resolved
         hits_target_illegally = resolved == target_resolved and not in_place
@@ -202,10 +201,14 @@ def preflight_batch(
     output_dir: str | Path | None = None,
     output_resolver: Callable[[BatchMatch], Path] | None = None,
     overwrite: bool = False,
+    in_place: bool = False,
+    options: MuxOptions | None = None,
 ) -> BatchPreflight:
     """Discover files and validate every match before expensive mux work."""
 
-    if output_dir is not None and output_resolver is not None:
+    if in_place and donor_dir is not None:
+        raise ValueError("in_place cannot be used with a donor directory")
+    if not in_place and output_dir is not None and output_resolver is not None:
         warn("output_dir is ignored when output_resolver is provided.", preflight_batch)
     preflight = _discover_batch(
         target_dir,
@@ -214,14 +217,17 @@ def preflight_batch(
         episode_offset=episode_offset,
         skip_unmatched=skip_unmatched,
     )
-    outputs = [
-        Path(output_resolver(match))
-        if output_resolver is not None
-        else _default_output_path(match.target, Path(output_dir) if output_dir is not None else None)
-        for match in preflight.matches
-    ]
-    collisions = _check_output_collisions(preflight.matches, outputs, overwrite=overwrite)
-    return replace(preflight, outputs=tuple(outputs), output_collisions=collisions)
+    if in_place:
+        outputs = [match.target for match in preflight.matches]
+    else:
+        outputs = [
+            Path(output_resolver(match))
+            if output_resolver is not None
+            else _default_output_path(match.target, Path(output_dir) if output_dir is not None else None)
+            for match in preflight.matches
+        ]
+    collisions = _check_output_collisions(preflight.matches, outputs, overwrite=overwrite, options=options, allow_in_place=in_place)
+    return preflight.model_copy(update={"outputs": tuple(outputs), "output_collisions": collisions})
 
 
 def _has_episode(path: Path) -> bool:
@@ -239,11 +245,15 @@ def process_batch(
     episode_padding: int = 2,
     skip_unmatched: bool = False,
     dry_run: bool = False,
+    in_place: bool = False,
+    show_name: str | None = None,
+    mkv_title: str | None = None,
     output_dir: str | Path | None = None,
     output_resolver: Callable[[BatchMatch, ParsedFile, Selection], Path] | None = None,
     overwrite: bool = False,
     options: MuxOptions | None = None,
     setup_factory: Callable[[BatchMatch, Path], None] | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> BatchResult | BatchPreflight:
     """Preflight and then process accepted pairs sequentially.
 
@@ -251,17 +261,23 @@ def process_batch(
     """
     from muxtools import ParsedFile
 
+    from .mux import _resolve_setup_tokens, can_edit_in_place, plan_mux, process_mux
     from .selection import MuxOptions, select_tracks, validate_options
 
     if episode_padding < 2:
         raise ValueError("episode_padding must be at least 2")
-    if output_dir is not None and output_resolver is not None:
+    if in_place and donor_dir is not None:
+        raise ValueError("in_place cannot be used with a donor directory")
+    if not in_place and output_dir is not None and output_resolver is not None:
         warn("output_dir is ignored when output_resolver is provided.", process_batch)
     mux_options = options or MuxOptions()
+    if in_place and not can_edit_in_place(mux_options, None, Path("dummy.mkv"), Path("dummy.mkv"), allow_implicit_in_place=False):
+        raise ValueError("in_place requires fix_tags and/or normalize_track_names without track selection, restyle, or sync policies")
     validate_options(
         mux_options,
         Path(donor_dir) if donor_dir is not None else None,
         donor_supplemental_info=donor_supplemental_info,
+        warn_unused=not dry_run,
     )
 
     preflight = _discover_batch(
@@ -276,12 +292,11 @@ def process_batch(
 
     parsed_cache: dict[Path, tuple[ParsedFile, ParsedFile | None, Selection]] = {}
     outputs: list[Path] = []
+    plans: list[MuxPlan] = []
     for match in preflight.matches:
-        if output_resolver is None and dry_run:
-            outputs.append(_default_output_path(match.target, Path(output_dir) if output_dir is not None else None))
-            continue
         target_info = ParsedFile.from_file(match.target, process_batch)
         donor_info = ParsedFile.from_file(match.donor, process_batch) if match.donor else None
+        match_warnings: list[str] = []
         selection = select_tracks(
             target_info,
             donor_info,
@@ -289,70 +304,138 @@ def process_batch(
             target_supplemental_info=supplemental_info,
             donor_supplemental_info=donor_supplemental_info,
             warn_unused=False,
+            warnings_out=match_warnings,
         )
         parsed_cache[match.target] = (target_info, donor_info, selection)
-        if output_resolver is None:
-            outputs.append(_default_output_path(match.target, Path(output_dir) if output_dir is not None else None))
-        else:
-            outputs.append(Path(output_resolver(match, target_info, selection)))
-
-    collisions = _check_output_collisions(preflight.matches, outputs, overwrite=overwrite, options=mux_options)
-    preflight = replace(preflight, outputs=tuple(outputs), output_collisions=collisions)
-    if not preflight.ok:
-        raise BatchValidationError(preflight)
-    if dry_run:
-        return preflight
-
-    from .mux import can_edit_in_place, process_mux
-
-    multi_season = len({match.episode.season for match in preflight.matches}) > 1
-    results: list[Path] = []
-    for match, output in zip(preflight.matches, preflight.outputs, strict=True):
-        in_place = can_edit_in_place(mux_options, match.donor, output, match.target, allow_implicit_in_place=False)
-        explicit_title: str | None = None
         if in_place:
-            if mux_options.transforms.fix_tags:
-                from .matching import parse_filename
-
-                info = parse_filename(match.target)
-                ep_str = format_episode(match.episode.number, episode_padding)
-                explicit_title = f"{info.title or match.target.stem} - {ep_str}"
-        elif setup_factory is not None:
-            setup_factory(match, output)
+            output = match.target
+        elif output_resolver is None:
+            output = _default_output_path(match.target, Path(output_dir) if output_dir is not None else None)
         else:
-            from muxtools import Setup
+            output = Path(output_resolver(match, target_info, selection))
+        outputs.append(output)
 
-            from .matching import parse_filename
+        info = parse_filename(match.target)
+        ep_str = format_episode(match.episode.number, episode_padding)
+        resolved_show = show_name or info.title or match.target.stem
+        match_in_place = can_edit_in_place(mux_options, match.donor, output, match.target, allow_implicit_in_place=False)
+        resolved_title: str | None = None
+        if mkv_title is not None:
+            resolved_title = _resolve_setup_tokens(mkv_title, show_name=resolved_show, episode=ep_str, clean=True) or None
+        elif not match_in_place or mux_options.transforms.fix_tags:
+            resolved_title = _resolve_setup_tokens("$show$ - $ep$", show_name=resolved_show, episode=ep_str, clean=True) or None
 
-            info = parse_filename(match.target)
-            ep_str = format_episode(match.episode.number, episode_padding)
-            workdir_name = match.episode.label() if multi_season else ep_str
-            Setup(
-                episode=ep_str,
-                show_name=info.title or match.target.stem,
-                out_dir=str(output.parent),
-                out_name=output.name,
-                clean_work_dirs=True,
-                work_dir=str(Path.cwd() / "_workdir" / workdir_name),
-            )
-        cached = parsed_cache.get(match.target)
-        result = process_mux(
+        plan = plan_mux(
             match.target,
             donor=match.donor,
             supplemental_info=supplemental_info,
             donor_supplemental_info=donor_supplemental_info,
             options=mux_options,
             outfile=output,
+            show_name=resolved_show,
+            episode=ep_str,
             overwrite=overwrite,
             allow_implicit_in_place=False,
-            explicit_mkv_title=explicit_title,
-            _target_info=cached[0] if cached else None,
-            _donor_info=cached[1] if cached else None,
-            _selection=cached[2] if cached else None,
+            explicit_mkv_title=resolved_title,
+            check_output_conflicts=False,
+            _target_info=target_info,
+            _donor_info=donor_info,
+            _selection=selection,
             _warn_options=False,
         )
-        results.append(Path(result))
-    return BatchResult(tuple(results), preflight.skipped, preflight)
+        if match_warnings:
+            plan = plan.model_copy(update={"warnings": tuple(dict.fromkeys((*match_warnings, *plan.warnings)))})
+        plans.append(plan)
+
+    collisions = _check_output_collisions(preflight.matches, outputs, overwrite=overwrite, options=mux_options)
+    preflight = preflight.model_copy(update={"outputs": tuple(outputs), "output_collisions": collisions, "plans": tuple(plans)})
+    if not preflight.ok:
+        raise BatchValidationError(preflight)
+    if dry_run:
+        return preflight
+
+    multi_season = len({match.episode.season for match in preflight.matches}) > 1
+    total = len(preflight.matches)
+    if on_progress is not None:
+        on_progress({"event": "batch_start", "total": total})
+    results: list[Path] = []
+    for idx, (match, plan) in enumerate(zip(preflight.matches, preflight.plans, strict=True), start=1):
+        match_in_place = plan.mode == "in_place"
+        if not match_in_place:
+            if setup_factory is not None:
+                setup_factory(match, plan.output)
+            else:
+                from muxtools import Setup
+
+                ep_str = plan.episode or format_episode(match.episode.number, episode_padding)
+                workdir_name = match.episode.label() if multi_season else ep_str
+                Setup(
+                    episode=ep_str,
+                    show_name=plan.show_name or match.target.stem,
+                    out_dir=str(plan.output.parent),
+                    out_name=plan.output.name,
+                    mkv_title_naming=mkv_title if mkv_title is not None else "$show$ - $ep$",
+                    clean_work_dirs=True,
+                    work_dir=str(Path.cwd() / "_workdir" / workdir_name),
+                )
+        if on_progress is not None:
+            on_progress(
+                {
+                    "event": "episode_start",
+                    "index": idx,
+                    "total": total,
+                    "episode": match.episode.label(),
+                    "target": str(plan.target),
+                    "donor": None if plan.donor is None else str(plan.donor),
+                    "output": str(plan.output),
+                    "mode": plan.mode,
+                }
+            )
+        cached = parsed_cache.get(match.target)
+        try:
+            result = process_mux(
+                plan.target,
+                donor=plan.donor,
+                supplemental_info=supplemental_info,
+                donor_supplemental_info=donor_supplemental_info,
+                options=mux_options,
+                outfile=plan.output,
+                overwrite=overwrite,
+                allow_implicit_in_place=False,
+                explicit_mkv_title=plan.mkv_title,
+                _target_info=cached[0] if cached else None,
+                _donor_info=cached[1] if cached else None,
+                _selection=cached[2] if cached else None,
+                _plan=plan,
+                _warn_options=False,
+            )
+        except Exception as error:
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "event": "episode_error",
+                        "index": idx,
+                        "total": total,
+                        "episode": match.episode.label(),
+                        "error": str(error),
+                    }
+                )
+            raise
+        resolved_result = Path(result)
+        results.append(resolved_result)
+        if on_progress is not None:
+            on_progress(
+                {
+                    "event": "episode_done",
+                    "index": idx,
+                    "total": total,
+                    "episode": match.episode.label(),
+                    "output": str(resolved_result.resolve()),
+                }
+            )
+    if on_progress is not None:
+        on_progress({"event": "batch_done", "total": total, "outputs": [str(path.resolve()) for path in results]})
+    return BatchResult(outputs=tuple(results), skipped=preflight.skipped, preflight=preflight)
 
 
 __all__ = [

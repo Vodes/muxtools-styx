@@ -9,16 +9,19 @@ from typing import Annotated, Any
 from cyclopts import App, Parameter
 from muxtools import ParsedFile, Setup
 
-from .batch import BatchMatch, BatchPreflight, BatchResult, process_batch
+from .batch import BatchMatch, BatchPreflight, BatchResult, BatchValidationError, process_batch
 from .inspect import format_inspection, inspect_file
 from .matching import format_episode, parse_filename
 from .mux import (
+    _prepare_mux_plan,
     _resolve_setup_tokens,
     can_edit_in_place,
     composed_media,
+    plan_mux,
     process_mux,
     resolve_output_template,
 )
+from .plan import format_mux_plan
 from .selection import MuxOptions, Selection, SyncOptions, TrackOptions, TransformOptions, validate_options
 
 app = App(name="muxtools-styx")
@@ -122,6 +125,10 @@ def _emit(value: dict[str, Any], human: str) -> None:
     print(json.dumps(value, ensure_ascii=False, separators=(",", ":")) if _JSON_MODE else human)
 
 
+def _emit_progress(event: dict[str, Any]) -> None:
+    print(json.dumps({"progress": event}, ensure_ascii=False, separators=(",", ":")), file=sys.stderr, flush=True)
+
+
 @app.command
 def mux(
     target: Path,
@@ -138,6 +145,8 @@ def mux(
     clean_work_dirs: bool = True,
     output: Annotated[Path | None, Parameter(name=["--output", "-o"])] = None,
     overwrite: bool = False,
+    dry_run: bool = False,
+    progress_json: bool = False,
     keep_video: bool = False,
     keep_audio: bool = False,
     fill_audio: bool = False,
@@ -161,10 +170,35 @@ def mux(
     """Mux one target, optionally retaining selected tracks from a donor."""
     formatted_episode, resolved_show = _infer_episode_and_show(target, episode, show_name, episode_padding)
     options = _options(**{key: value for key, value in locals().items() if key in _options.__annotations__})
-    validate_options(options, donor, target=target, donor_supplemental_info=donor_supplemental_info)
+    validate_options(options, donor, target=target, donor_supplemental_info=donor_supplemental_info, warn_unused=not dry_run)
 
     allow_implicit_in_place = out_dir is None and out_name is None
     in_place = can_edit_in_place(options, donor, output, target, allow_implicit_in_place=allow_implicit_in_place)
+    if dry_run:
+        effective_title = (
+            (_DEFAULT_MKV_TITLE if mkv_title is None else mkv_title)
+            if (not in_place or mkv_title is not None or options.transforms.fix_tags)
+            else None
+        )
+        plan = plan_mux(
+            target,
+            donor=donor,
+            supplemental_info=supplemental_info,
+            donor_supplemental_info=donor_supplemental_info,
+            options=options,
+            outfile=output,
+            out_dir=None if (in_place or output is not None) else (_DEFAULT_OUT_DIR if out_dir is None else out_dir),
+            out_name=None if (in_place or output is not None) else (_DEFAULT_OUT_NAME if out_name is None else out_name),
+            mkv_title=effective_title,
+            show_name=resolved_show,
+            episode=formatted_episode,
+            overwrite=overwrite,
+            allow_implicit_in_place=allow_implicit_in_place,
+            _warn_options=False,
+        )
+        _emit(plan.to_dict(), format_mux_plan(plan))
+        return
+
     explicit_title: str | None = None
     created_workdir: Path | None = None
     created_workdir_root = False
@@ -192,6 +226,38 @@ def mux(
         if not existed_before and setup.work_dir:
             created_workdir = Path(setup.work_dir)
 
+    preview_plan = None
+    preview_target_info = None
+    if progress_json:
+        preview_plan, preview_target_info, _, _ = _prepare_mux_plan(
+            target,
+            donor=donor,
+            supplemental_info=supplemental_info,
+            donor_supplemental_info=donor_supplemental_info,
+            options=options,
+            outfile=output,
+            out_dir=None if (in_place or output is not None) else (_DEFAULT_OUT_DIR if out_dir is None else out_dir),
+            out_name=None if (in_place or output is not None) else (_DEFAULT_OUT_NAME if out_name is None else out_name),
+            mkv_title=explicit_title if in_place else (_DEFAULT_MKV_TITLE if mkv_title is None else mkv_title),
+            show_name=resolved_show,
+            episode=formatted_episode,
+            overwrite=overwrite,
+            allow_implicit_in_place=allow_implicit_in_place,
+            _warn_options=False,
+            _emit_tpp_warning=False,
+        )
+        _emit_progress(
+            {
+                "event": "episode_start",
+                "index": 1,
+                "total": 1,
+                "episode": formatted_episode,
+                "target": str(preview_plan.target),
+                "donor": None if preview_plan.donor is None else str(preview_plan.donor),
+                "output": str(preview_plan.output),
+                "mode": preview_plan.mode,
+            }
+        )
     try:
         result = process_mux(
             target,
@@ -203,14 +269,20 @@ def mux(
             overwrite=overwrite,
             allow_implicit_in_place=allow_implicit_in_place,
             explicit_mkv_title=explicit_title,
+            _target_info=preview_target_info,
+            _plan=preview_plan,
             _warn_options=False,
         )
-    except Exception:
+    except Exception as error:
+        if progress_json:
+            _emit_progress({"event": "episode_error", "index": 1, "total": 1, "episode": formatted_episode, "error": str(error)})
         if created_workdir is not None and created_workdir.is_dir() and not any(created_workdir.iterdir()):
             created_workdir.rmdir()
             if created_workdir_root and created_workdir.parent.is_dir() and not any(created_workdir.parent.iterdir()):
                 created_workdir.parent.rmdir()
         raise
+    if progress_json:
+        _emit_progress({"event": "episode_done", "index": 1, "total": 1, "episode": formatted_episode, "output": str(result.resolve())})
     _emit({"output": str(result.resolve())}, f"Output: {result.resolve()}")
 
 
@@ -248,11 +320,13 @@ def batch(
     episode_offset: int = 0,
     skip_unmatched: bool = False,
     dry_run: bool = False,
+    in_place: bool = False,
+    progress_json: bool = False,
     episode_padding: Annotated[int, Parameter(help="Minimum digits for numeric episode identifiers (at least 2).")] = 2,
     show_name: str | None = None,
-    out_dir: Path = _DEFAULT_OUT_DIR,
-    out_name: str = _DEFAULT_OUT_NAME,
-    mkv_title: str = _DEFAULT_MKV_TITLE,
+    out_dir: Annotated[Path | None, Parameter(help="Output directory (defaults to 'premux').")] = None,
+    out_name: Annotated[str | None, Parameter(help="Output filename template (defaults to '$show$ - $ep$ (premux)').")] = None,
+    mkv_title: Annotated[str | None, Parameter(help="MKV container title template (defaults to '$show$ - $ep$').")] = None,
     clean_work_dirs: bool = True,
     overwrite: bool = False,
     keep_video: bool = False,
@@ -276,15 +350,24 @@ def batch(
     treat_enm_as_english: Annotated[bool, Parameter(help="Treat enm (Honorifics) tracks as English for selection and restyling.")] = True,
 ) -> None:
     """Preflight and sequentially process an episode directory."""
+    if in_place and (out_dir is not None or out_name is not None):
+        raise ValueError("--in-place cannot be combined with --out-dir or --out-name")
+    resolved_out_dir = _DEFAULT_OUT_DIR if out_dir is None else out_dir
+    resolved_out_name = _DEFAULT_OUT_NAME if out_name is None else out_name
+    resolved_mkv_title = _DEFAULT_MKV_TITLE if mkv_title is None else mkv_title
     options = _options(**{key: value for key, value in locals().items() if key in _options.__annotations__})
-    resolver = lambda match, target_info, selection: _resolve_batch_output(
-        match,
-        target_info,
-        selection,
-        out_dir,
-        out_name,
-        show_name,
-        episode_padding,
+    resolver = (
+        None
+        if in_place
+        else lambda match, target_info, selection: _resolve_batch_output(
+            match,
+            target_info,
+            selection,
+            resolved_out_dir,
+            resolved_out_name,
+            show_name,
+            episode_padding,
+        )
     )
 
     def setup_match(match: BatchMatch, outfile: Path) -> None:
@@ -297,11 +380,12 @@ def batch(
             show_name=show_name,
             out_dir=outfile.parent,
             out_name=outfile.name,
-            mkv_title=mkv_title,
+            mkv_title=resolved_mkv_title,
             clean_work_dirs=clean_work_dirs,
             work_dir=Path.cwd() / "_workdir" / workdir_name,
         )
 
+    effective_mkv_title = resolved_mkv_title if (not in_place or mkv_title is not None or options.transforms.fix_tags) else None
     result = process_batch(
         target_dir,
         donor_dir=donor_dir,
@@ -312,10 +396,14 @@ def batch(
         episode_padding=episode_padding,
         skip_unmatched=skip_unmatched,
         dry_run=dry_run,
+        in_place=in_place,
+        show_name=show_name,
+        mkv_title=effective_mkv_title,
         output_resolver=resolver,
         overwrite=overwrite,
         options=options,
         setup_factory=setup_match,
+        on_progress=_emit_progress if progress_json else None,
     )
     if isinstance(result, BatchPreflight):
         _emit(result.to_dict(), _format_preflight(result))
@@ -329,7 +417,11 @@ def _format_preflight(preflight: BatchPreflight) -> str:
     for idx, match in enumerate(preflight.matches):
         donor = f" <- {match.donor.name}" if match.donor else ""
         output = f" -> {preflight.outputs[idx]}" if idx < len(preflight.outputs) else ""
-        lines.append(f"  {match.episode}: {match.target.name}{donor}{output}")
+        plan_suffix = ""
+        if idx < len(preflight.plans):
+            plan = preflight.plans[idx]
+            plan_suffix = f" [{plan.mode}, {len(plan.tracks)} kept/{len(plan.dropped_tracks)} dropped]"
+        lines.append(f"  {match.episode}: {match.target.name}{donor}{output}{plan_suffix}")
     if preflight.skipped:
         lines.append("Skipped: " + ", ".join(path.name for path in preflight.skipped))
     if preflight.unused_donors:
@@ -350,7 +442,10 @@ def main() -> None:
         raise SystemExit(130) from None
     except Exception as error:  # noqa: BLE001 - the CLI boundary emits stable errors.
         if _JSON_MODE:
-            print(json.dumps({"error": {"code": error.__class__.__name__, "message": str(error)}}, ensure_ascii=False), file=sys.stderr)
+            payload: dict[str, Any] = {"code": error.__class__.__name__, "message": str(error)}
+            if isinstance(error, BatchValidationError):
+                payload["preflight"] = error.preflight.to_dict()
+            print(json.dumps({"error": payload}, ensure_ascii=False, separators=(",", ":")), file=sys.stderr)
         else:
             print(f"error: {error}", file=sys.stderr)
         raise SystemExit(1) from None

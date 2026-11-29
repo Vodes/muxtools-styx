@@ -48,10 +48,11 @@ def display_language(track: TrackInfo, *, treat_enm_as_english: bool = True) -> 
 
 
 def _track_channels(track: TrackInfo) -> str | None:
-    channels = track.raw_ffprobe.channels
+    raw = getattr(track, "raw_ffprobe", None)
+    channels = getattr(raw, "channels", None)
     if not channels:
         return None
-    layout = (track.raw_ffprobe.channel_layout or "").casefold().split(" ", 1)[0]
+    layout = (getattr(raw, "channel_layout", None) or "").casefold().split(" ", 1)[0]
     if match := re.match(r"\d+\.\d+(?:\.\d+)?", layout):
         return match.group(0)
     return f"{channels - 1}.1" if "lfe" in layout else f"{channels}.0"

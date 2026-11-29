@@ -227,6 +227,7 @@ def validate_options(
     target: Path | None = None,
     donor_supplemental_info: str | None = None,
     warn_unused: bool = True,
+    warnings_out: list[str] | None = None,
 ) -> None:
     tracks = options.tracks
     if tracks.keep_audio and tracks.fill_audio:
@@ -245,10 +246,18 @@ def validate_options(
         raise ValueError("the selected policy requires a donor file")
     if donor is not None and target is not None and donor.expanduser().resolve() == target.expanduser().resolve():
         raise ValueError("donor file cannot be the same as target file")
-    if warn_unused and donor is None and donor_supplemental_info:
-        warn("donor_supplemental_info is ignored without a donor file.", validate_options)
-    if warn_unused and donor is not None and not (any(donor_required_flags) or tracks.best_audio):
-        warn("A donor file was provided, but no donor-using policy is active; donor will be ignored.", validate_options)
+    if donor is None and donor_supplemental_info:
+        message = "donor_supplemental_info is ignored without a donor file."
+        if warnings_out is not None:
+            warnings_out.append(message)
+        if warn_unused:
+            warn(message, validate_options)
+    if donor is not None and not (any(donor_required_flags) or tracks.best_audio):
+        message = "A donor file was provided, but no donor-using policy is active; donor will be ignored."
+        if warnings_out is not None:
+            warnings_out.append(message)
+        if warn_unused:
+            warn(message, validate_options)
 
 
 def select_tracks(
@@ -259,6 +268,7 @@ def select_tracks(
     target_supplemental_info: str | None = None,
     donor_supplemental_info: str | None = None,
     warn_unused: bool = True,
+    warnings_out: list[str] | None = None,
 ) -> Selection:
     validate_options(
         options,
@@ -266,6 +276,7 @@ def select_tracks(
         target=target.source,
         donor_supplemental_info=donor_supplemental_info,
         warn_unused=warn_unused,
+        warnings_out=warnings_out,
     )
     policy = options.tracks
     enm = options.treat_enm_as_english
@@ -366,14 +377,26 @@ def select_tracks(
 
     if donor is not None:
         if options.sync.audio_sync != 0 and not any(item.source_file == donor.source for item in audio):
-            warn("audio_sync was set, but no donor audio track was selected.", select_tracks)
+            message = "audio_sync was set, but no donor audio track was selected."
+            if warnings_out is not None:
+                warnings_out.append(message)
+            if warn_unused:
+                warn(message, select_tracks)
         if options.sync.sub_sync != 0 and not any(item.source_file == donor.source for item in subtitles):
-            warn("sub_sync was set, but no donor subtitle track was selected.", select_tracks)
+            message = "sub_sync was set, but no donor subtitle track was selected."
+            if warnings_out is not None:
+                warnings_out.append(message)
+            if warn_unused:
+                warn(message, select_tracks)
         if (
             options.sync.audio_sync != 0
             and options.sync.sub_sync == 0
             and any((item.source_file, item.track.index) in fill_companion_keys for item in subtitles)
         ):
-            warn("fill_audio imported donor companion subtitles while audio_sync is non-zero and sub_sync is 0.", select_tracks)
+            message = "fill_audio imported donor companion subtitles while audio_sync is non-zero and sub_sync is 0."
+            if warnings_out is not None:
+                warnings_out.append(message)
+            if warn_unused:
+                warn(message, select_tracks)
 
     return Selection(tuple(video), tuple(audio), tuple(subtitles), target.source)

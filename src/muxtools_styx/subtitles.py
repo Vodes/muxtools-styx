@@ -21,6 +21,7 @@ from muxtools import (
 )
 
 from .metadata import FixedMetadata
+from .plan import AttachmentPlan, TrackPlan
 from .selection import SelectedTrack, canonical_languages, is_cc_or_sdh, matches_any_language
 
 _FONT_SUFFIXES = frozenset({".ttf", ".otf", ".ttc", ".otc"})
@@ -92,15 +93,11 @@ def _file_sha256(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def transform_subtitles(
-    selected: tuple[SelectedTrack, ...],
-    languages: tuple[str, ...],
+def _restyle_planned_tracks(
+    restyle_tracks: list[TrackPlan],
+    kept_attachment_sources: set[Path],
     *,
-    title_for: Callable[[SelectedTrack], str],
-    target_source: Path,
-    donor_delay: int = 0,
-    fixed: FixedMetadata | None = None,
-    treat_enm_as_english: bool = True,
+    fix_tags: bool,
 ) -> tuple[list[SubTrack], list[FontFile], set[tuple[Path, int]]]:
     tracks: list[SubTrack] = []
     restyled_subs: list[SubFile] = []
@@ -108,37 +105,19 @@ def transform_subtitles(
     transformed: set[tuple[Path, int]] = set()
     attachment_fonts: dict[Path, list[PathLike]] = {}
 
-    wanted_languages = canonical_languages(languages)
-    planned_restyle = {
-        (item.source_file, item.track.index) for item in selected if _will_restyle(item, wanted_languages, treat_enm_as_english=treat_enm_as_english)
-    }
-    kept_attachment_sources = {
-        item.source_file
-        for item in selected
-        if (item.source_file, item.track.index) not in planned_restyle and item.track.codec_name.casefold() in {"ass", "ssa"}
-    }
     kept_container_hashes: set[str] = set()
-    if planned_restyle:
+    if restyle_tracks:
         for kept_source in kept_attachment_sources:
             attachment_fonts[kept_source] = _extract_font_attachments(kept_source)
             for path in attachment_fonts[kept_source]:
                 if path is not None and (digest := _file_sha256(Path(path))) is not None:
                     kept_container_hashes.add(digest)
 
-    for item in selected:
-        if not matches_any_language(item.track, wanted_languages, treat_enm_as_english=treat_enm_as_english):
-            continue
-        track = item.track
-        if is_cc_or_sdh(track):
-            continue
-        if track.codec_name.casefold() != "ass":
-            warn(f"Restyling is unsupported for {track.codec_name}; keeping subtitle track {track.relative_index} unchanged.", transform_subtitles)
-            continue
-
+    for planned in restyle_tracks:
         # mkvextract writes the container timestamps into ASS events; carrying the
         # reported container delay into SubTrack would apply it a second time.
-        subtitle = SubFile.from_mkv(item.source_file, track.relative_index, preserve_delay=False)
-        _disambiguate_extracted_sub(subtitle, item.source_file, track.index)
+        subtitle = SubFile.from_mkv(planned.source_file, planned.relative_index, preserve_delay=False)
+        _disambiguate_extracted_sub(subtitle, planned.source_file, planned.index)
         subtitle.unfuck_cr(
             alt_styles=["overlap", "subtitle-2"],
             dialogue_styles=["main", "default", "narrator", "narration", "subtitle", "bd dx"],
@@ -149,26 +128,19 @@ def transform_subtitles(
         subtitle.clean_styles()
         _repair_layout_resolution(subtitle)
         restyled_subs.append(subtitle)
-        if item.source_file not in attachment_fonts:
-            attachment_fonts[item.source_file] = _extract_font_attachments(item.source_file)
-        language = track.sanitized_lang.to_tag() or "und"
-        default = track.is_default
-        forced = track.is_forced
-        hearing_impaired: bool | None = None
-        if fixed is not None:
-            language, default, forced, hearing_impaired = fixed[(item.source_file, track.index)]
-        track_args = ["--hearing-impaired-flag", f"0:{'yes' if hearing_impaired else 'no'}"] if hearing_impaired is not None else None
+        if planned.source_file not in attachment_fonts:
+            attachment_fonts[planned.source_file] = _extract_font_attachments(planned.source_file)
+        track_args = ["--hearing-impaired-flag", f"0:{'yes' if planned.final_hearing_impaired else 'no'}"] if fix_tags else None
         output_track = subtitle.to_track(
-            title_for(item),
-            language,
-            default,
-            forced,
+            planned.final_title or "",
+            planned.final_language,
+            planned.final_default,
+            planned.final_forced,
             args=track_args,
         )
-        if item.source_file != target_source:
-            output_track.delay += donor_delay
+        output_track.delay += planned.sync_ms
         tracks.append(output_track)
-        transformed.add((item.source_file, track.index))
+        transformed.add((planned.source_file, planned.index))
 
     if restyled_subs:
         all_source_fonts = [path for source_paths in attachment_fonts.values() for path in source_paths]
@@ -180,3 +152,82 @@ def transform_subtitles(
             fonts_by_key[digest or str(resolved)] = font
 
     return tracks, list(fonts_by_key.values()), transformed
+
+
+def transform_planned_subtitles(
+    tracks: tuple[TrackPlan, ...],
+    attachments: tuple[AttachmentPlan, ...],
+    *,
+    fix_tags: bool,
+) -> tuple[list[SubTrack], list[FontFile], set[tuple[Path, int]]]:
+    for track in tracks:
+        if track.restyle_skipped_reason is not None:
+            warn(f"Restyling is unsupported for {track.codec}; keeping subtitle track {track.relative_index} unchanged.", transform_subtitles)
+    restyle_tracks = [track for track in tracks if track.will_restyle]
+    if not restyle_tracks:
+        return [], [], set()
+    kept_attachment_sources = {att.source_file for att in attachments if att.keep_container_attachments}
+    return _restyle_planned_tracks(restyle_tracks, kept_attachment_sources, fix_tags=fix_tags)
+
+
+def transform_subtitles(
+    selected: tuple[SelectedTrack, ...],
+    languages: tuple[str, ...],
+    *,
+    title_for: Callable[[SelectedTrack], str],
+    target_source: Path,
+    donor_delay: int = 0,
+    fixed: FixedMetadata | None = None,
+    treat_enm_as_english: bool = True,
+) -> tuple[list[SubTrack], list[FontFile], set[tuple[Path, int]]]:
+    wanted_languages = canonical_languages(languages)
+    planned_restyle = {
+        (item.source_file, item.track.index) for item in selected if _will_restyle(item, wanted_languages, treat_enm_as_english=treat_enm_as_english)
+    }
+    kept_attachment_sources = {
+        item.source_file
+        for item in selected
+        if (item.source_file, item.track.index) not in planned_restyle and item.track.codec_name.casefold() in {"ass", "ssa"}
+    }
+
+    restyle_tracks: list[TrackPlan] = []
+    for item in selected:
+        if not matches_any_language(item.track, wanted_languages, treat_enm_as_english=treat_enm_as_english):
+            continue
+        track = item.track
+        if is_cc_or_sdh(track):
+            continue
+        if track.codec_name.casefold() != "ass":
+            warn(f"Restyling is unsupported for {track.codec_name}; keeping subtitle track {track.relative_index} unchanged.", transform_subtitles)
+            continue
+        language = track.sanitized_lang.to_tag() or "und"
+        default = bool(track.is_default)
+        forced = bool(track.is_forced)
+        hearing_impaired = False
+        if fixed is not None:
+            language, default, forced, hearing_impaired = fixed[(item.source_file, track.index)]
+        restyle_tracks.append(
+            TrackPlan(
+                source="target" if item.source_file == target_source else "donor",
+                source_file=item.source_file,
+                kind="subtitle",
+                index=track.index,
+                mkvmerge_id=track.index,
+                relative_index=track.relative_index,
+                codec=track.codec_name,
+                original_language=track.sanitized_lang.to_tag() or "und",
+                final_language=language,
+                original_title=track.title,
+                final_title=title_for(item),
+                original_default=bool(track.is_default),
+                final_default=default,
+                original_forced=bool(track.is_forced),
+                final_forced=forced,
+                original_hearing_impaired=False,
+                final_hearing_impaired=hearing_impaired,
+                sync_ms=donor_delay if item.source_file != target_source else 0,
+                will_restyle=True,
+            )
+        )
+
+    return _restyle_planned_tracks(restyle_tracks, kept_attachment_sources, fix_tags=fixed is not None)

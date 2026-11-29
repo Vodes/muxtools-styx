@@ -10,16 +10,14 @@ from warnings import warn as python_warn
 from muxtools import ParsedFile, Premux, TrackType, apply_dynamic_tokens, get_setup_attr, get_setup_dir, mux
 from muxtools.muxing.muxer import clean_name
 
-from .metadata import edit_metadata_in_place, fixed_metadata, metadata_arguments
+from .metadata import edit_metadata_in_place, planned_metadata_arguments
+from .plan import MuxMode, MuxPlan, TrackKind, TrackPlan, build_mux_plan
 from .selection import (
     MuxOptions,
-    SelectedTrack,
     Selection,
-    mkvmerge_track_id,
     select_tracks,
 )
-from .subtitles import transform_subtitles
-from .sync import sync_arguments
+from .subtitles import transform_planned_subtitles
 
 _UNRESOLVED_TOKEN_RE = re.compile(r"\$[A-Za-z0-9_]+\$")
 
@@ -31,97 +29,103 @@ def _existing_file(path: Path, label: str) -> Path:
     return resolved
 
 
-def _group_by_source(tracks: tuple[SelectedTrack, ...], chapter_source: Path) -> dict[Path, list[SelectedTrack]]:
-    grouped: dict[Path, list[SelectedTrack]] = defaultdict(list)
-    for selected in tracks:
-        grouped[selected.source_file].append(selected)
+def _group_planned_by_source(tracks: tuple[TrackPlan, ...], chapter_source: Path) -> dict[Path, list[TrackPlan]]:
+    grouped: dict[Path, list[TrackPlan]] = defaultdict(list)
+    for planned in tracks:
+        grouped[planned.source_file].append(planned)
     grouped.setdefault(chapter_source, [])
     return grouped
 
 
-def _track_ids(tracks: list[SelectedTrack], kind: TrackType) -> list[int] | None:
-    result = [mkvmerge_track_id(item.track) for item in tracks if item.track.type == kind]
+def _planned_track_ids(tracks: list[TrackPlan], kind: TrackKind) -> list[int] | None:
+    result = [item.mkvmerge_id for item in tracks if item.kind == kind]
     return result or None
 
 
-def _keep_attachments(tracks: list[SelectedTrack]) -> bool:
-    return any(item.track.type == TrackType.SUB and item.track.codec_name.casefold() in {"ass", "ssa"} for item in tracks)
+def _planned_sync_arguments(tracks: list[TrackPlan]) -> list[str]:
+    arguments: list[str] = []
+    for item in tracks:
+        if item.sync_ms != 0:
+            arguments.extend(("--sync", f"{item.mkvmerge_id}:{item.sync_ms}"))
+    return arguments
 
 
-def build_mux_inputs(selection: Selection, options: MuxOptions) -> list[Any]:
-    all_selected = (*selection.video, *selection.audio, *selection.subtitles)
-    grouped = _group_by_source(all_selected, selection.chapter_source)
+def build_mux_inputs_from_plan(plan: MuxPlan, options: MuxOptions) -> list[Any]:
+    grouped = _group_planned_by_source(plan.tracks, plan.chapter_source)
+    attachment_keep = {att.source_file: att.keep_container_attachments for att in plan.attachments}
+
     transformed_tracks: list[Any] = []
     fonts: list[Any] = []
     transformed: set[tuple[Path, int]] = set()
-    fixed = (
-        fixed_metadata((*selection.audio, *selection.subtitles), treat_enm_as_english=options.treat_enm_as_english)
-        if options.transforms.fix_tags
-        else {}
-    )
-
-    from .naming import normalized_track_title
-
-    normalize_title = lambda item: normalized_track_title(item, treat_enm_as_english=options.treat_enm_as_english)
-
     if options.transforms.restyle_subs:
-        transformed_title = normalize_title if options.transforms.normalize_track_names else lambda item: item.track.title or ""
-        transformed_tracks, fonts, transformed = transform_subtitles(
-            selection.subtitles,
-            options.transforms.restyle_languages,
-            title_for=transformed_title,
-            target_source=selection.chapter_source,
-            donor_delay=options.sync.sub_sync,
-            fixed=fixed if options.transforms.fix_tags else None,
-            treat_enm_as_english=options.treat_enm_as_english,
+        transformed_tracks, fonts, transformed = transform_planned_subtitles(
+            plan.tracks,
+            plan.attachments,
+            fix_tags=options.transforms.fix_tags,
         )
 
     inputs: list[Premux] = []
     source_file_ids: dict[Path, int] = {}
-    for source, selected in grouped.items():
-        passthrough = [item for item in selected if (item.source_file, item.track.index) not in transformed]
-        if not passthrough and source != selection.chapter_source:
+    for source, planned_tracks in grouped.items():
+        passthrough = [item for item in planned_tracks if (item.source_file, item.index) not in transformed]
+        if not passthrough and source != plan.chapter_source:
             continue
         arguments: list[str] = ["--no-global-tags"]
-        if source != selection.chapter_source:
-            arguments.extend(sync_arguments([item for item in passthrough if item.track.type == TrackType.AUDIO], options.sync.audio_sync))
-            arguments.extend(sync_arguments([item for item in passthrough if item.track.type == TrackType.SUB], options.sync.sub_sync))
+        arguments.extend(_planned_sync_arguments(passthrough))
         arguments.extend(
-            metadata_arguments(
-                [item for item in passthrough if item.track.type in (TrackType.AUDIO, TrackType.SUB)],
+            planned_metadata_arguments(
+                passthrough,
                 normalize_names=options.transforms.normalize_track_names,
                 fix_tags=options.transforms.fix_tags,
-                title_for=normalize_title,
-                fixed=fixed,
             )
         )
         source_file_ids[source] = len(inputs)
         inputs.append(
             Premux(
                 source,
-                video=_track_ids(passthrough, TrackType.VIDEO),
-                audio=_track_ids(passthrough, TrackType.AUDIO),
-                subtitles=_track_ids(passthrough, TrackType.SUB),
-                keep_attachments=_keep_attachments(passthrough),
-                keep_chapters=source == selection.chapter_source,
+                video=_planned_track_ids(passthrough, "video"),
+                audio=_planned_track_ids(passthrough, "audio"),
+                subtitles=_planned_track_ids(passthrough, "subtitle"),
+                keep_attachments=attachment_keep.get(source, False),
+                keep_chapters=source == plan.chapter_source,
                 mkvmerge_args=arguments,
                 assume_absolute=True,
             )
         )
 
-    transformed_keys = [(item.source_file, item.track.index) for item in selection.subtitles if (item.source_file, item.track.index) in transformed]
+    transformed_keys = [
+        (item.source_file, item.index) for item in plan.tracks if item.kind == "subtitle" and (item.source_file, item.index) in transformed
+    ]
     transformed_file_ids = {key: len(inputs) + offset for offset, key in enumerate(transformed_keys)}
     track_order: list[str] = []
-    for item in all_selected:
-        key = (item.source_file, item.track.index)
+    for item in plan.tracks:
+        key = (item.source_file, item.index)
         if key in transformed_file_ids:
             track_order.append(f"{transformed_file_ids[key]}:0")
         elif item.source_file in source_file_ids:
-            track_order.append(f"{source_file_ids[item.source_file]}:{mkvmerge_track_id(item.track)}")
+            track_order.append(f"{source_file_ids[item.source_file]}:{item.mkvmerge_id}")
     if inputs and track_order:
         inputs[0].args = ["--track-order", ",".join(track_order), *inputs[0].args]
 
     return [*inputs, *transformed_tracks, *fonts]
+
+
+def build_mux_inputs(selection: Selection, options: MuxOptions) -> list[Any]:
+    donors = {item.source_file for item in (*selection.video, *selection.audio, *selection.subtitles) if item.source_file != selection.chapter_source}
+    donor = next(iter(donors), None)
+    plan = build_mux_plan(
+        mode="remux",
+        target=selection.chapter_source,
+        donor=donor,
+        output=selection.chapter_source,
+        will_overwrite=False,
+        mkv_title=None,
+        target_info=None,
+        donor_info=None,
+        selection=selection,
+        options=options,
+    )
+    return build_mux_inputs_from_plan(plan, options)
 
 
 def composed_media(target: ParsedFile, selection: Selection) -> ParsedFile:
@@ -218,6 +222,246 @@ def can_edit_in_place(
     return metadata_only and donor is None and not has_track_policy and not transforms.restyle_subs and not has_sync and output_is_target
 
 
+def _resolve_plan_title(
+    *,
+    mode: MuxMode,
+    options: MuxOptions,
+    explicit_mkv_title: str | None,
+    mkv_title: str | None,
+    show_name: str | None,
+    episode: str | None,
+) -> str | None:
+    if explicit_mkv_title is not None:
+        return explicit_mkv_title or None
+    if mkv_title is not None:
+        return _resolve_setup_tokens(mkv_title, show_name=show_name, episode=episode, clean=True) or None
+    if mode == "in_place" and not options.transforms.fix_tags:
+        return None
+    setup_title = str(get_setup_attr("mkv_title_naming", ""))
+    return (_resolve_setup_tokens(setup_title, show_name=show_name, episode=episode, clean=True) or None) if setup_title else None
+
+
+def _prepare_mux_plan(
+    target: Path,
+    *,
+    donor: Path | None = None,
+    supplemental_info: str | None = None,
+    donor_supplemental_info: str | None = None,
+    options: MuxOptions | None = None,
+    outfile: Path | None = None,
+    out_dir: Path | None = None,
+    out_name: str | None = None,
+    mkv_title: str | None = None,
+    show_name: str | None = None,
+    episode: str | None = None,
+    overwrite: bool = False,
+    allow_implicit_in_place: bool = True,
+    explicit_mkv_title: str | None = None,
+    check_output_conflicts: bool = True,
+    _target_info: ParsedFile | None = None,
+    _donor_info: ParsedFile | None = None,
+    _selection: Selection | None = None,
+    _warn_options: bool = True,
+    _emit_tpp_warning: bool = True,
+) -> tuple[MuxPlan, ParsedFile, ParsedFile | None, Selection]:
+    options = options or MuxOptions()
+    target = _existing_file(target, "target")
+    donor = _existing_file(donor, "donor") if donor is not None else None
+    warnings: list[str] = []
+    if options.transforms.tpp:
+        message = "TPP is not implemented; the option is currently a no-op."
+        warnings.append(message)
+        if _emit_tpp_warning:
+            python_warn(message, stacklevel=2)
+
+    target_info = _target_info if _target_info is not None else ParsedFile.from_file(target, process_mux)
+    donor_info = _donor_info if _donor_info is not None else (ParsedFile.from_file(donor, process_mux) if donor is not None else None)
+    selection = (
+        _selection
+        if _selection is not None
+        else select_tracks(
+            target_info,
+            donor_info,
+            options,
+            target_supplemental_info=supplemental_info,
+            donor_supplemental_info=donor_supplemental_info,
+            warn_unused=_warn_options,
+            warnings_out=warnings,
+        )
+    )
+
+    if can_edit_in_place(options, donor, outfile, target, allow_implicit_in_place=allow_implicit_in_place):
+        if target.suffix.casefold() != ".mkv":
+            raise ValueError("in-place metadata editing requires an MKV input")
+        resolved_title = _resolve_plan_title(
+            mode="in_place",
+            options=options,
+            explicit_mkv_title=explicit_mkv_title,
+            mkv_title=mkv_title,
+            show_name=show_name,
+            episode=episode,
+        )
+        plan = build_mux_plan(
+            mode="in_place",
+            target=target,
+            donor=donor,
+            output=target,
+            will_overwrite=False,
+            mkv_title=resolved_title,
+            target_info=target_info,
+            donor_info=donor_info,
+            selection=selection,
+            options=options,
+            episode=episode,
+            show_name=show_name,
+            target_supplemental_info=supplemental_info,
+            donor_supplemental_info=donor_supplemental_info,
+            warnings=tuple(warnings),
+        )
+        return plan, target_info, donor_info, selection
+
+    if outfile is not None:
+        resolved_outfile = _resolve_explicit_output(outfile, target_info, selection)
+    elif out_dir is not None or out_name is not None:
+        template = _resolve_setup_tokens(
+            "$show$ - $ep$ (premux)" if out_name is None else out_name,
+            show_name=show_name,
+            episode=episode,
+        )
+        resolved_outfile = resolve_output_template(
+            template,
+            composed_media(target_info, selection),
+            Path("premux") if out_dir is None else out_dir,
+        )
+    else:
+        resolved_outfile = resolve_setup_output(target_info, selection)
+
+    if check_output_conflicts:
+        if resolved_outfile == target:
+            if can_edit_in_place(options, donor, target, target, allow_implicit_in_place=False):
+                raise ValueError("output resolves to the input file; omit --out-dir/--out-name or pass -o matching the input to edit in place")
+            raise ValueError("output may equal the input only when using fix_tags and/or normalize_track_names without other policies")
+        if donor is not None and resolved_outfile == donor:
+            raise ValueError("output cannot overwrite the donor file")
+        if resolved_outfile.exists() and not overwrite:
+            raise FileExistsError(f"output already exists: {resolved_outfile}")
+
+    resolved_title = _resolve_plan_title(
+        mode="remux",
+        options=options,
+        explicit_mkv_title=explicit_mkv_title,
+        mkv_title=mkv_title,
+        show_name=show_name,
+        episode=episode,
+    )
+    plan = build_mux_plan(
+        mode="remux",
+        target=target,
+        donor=donor,
+        output=resolved_outfile,
+        will_overwrite=resolved_outfile.exists() and overwrite,
+        mkv_title=resolved_title,
+        target_info=target_info,
+        donor_info=donor_info,
+        selection=selection,
+        options=options,
+        episode=episode,
+        show_name=show_name,
+        target_supplemental_info=supplemental_info,
+        donor_supplemental_info=donor_supplemental_info,
+        warnings=tuple(warnings),
+    )
+    return plan, target_info, donor_info, selection
+
+
+def plan_mux(
+    target: Path,
+    *,
+    donor: Path | None = None,
+    supplemental_info: str | None = None,
+    donor_supplemental_info: str | None = None,
+    options: MuxOptions | None = None,
+    outfile: Path | None = None,
+    out_dir: Path | None = None,
+    out_name: str | None = None,
+    mkv_title: str | None = None,
+    show_name: str | None = None,
+    episode: str | None = None,
+    overwrite: bool = False,
+    allow_implicit_in_place: bool = True,
+    explicit_mkv_title: str | None = None,
+    check_output_conflicts: bool = True,
+    _target_info: ParsedFile | None = None,
+    _donor_info: ParsedFile | None = None,
+    _selection: Selection | None = None,
+    _warn_options: bool = False,
+) -> MuxPlan:
+    """Validate, probe, and plan one mux operation without writing to disk or mutating Setup."""
+    plan, _, _, _ = _prepare_mux_plan(
+        target,
+        donor=donor,
+        supplemental_info=supplemental_info,
+        donor_supplemental_info=donor_supplemental_info,
+        options=options,
+        outfile=outfile,
+        out_dir=out_dir,
+        out_name=out_name,
+        mkv_title=mkv_title,
+        show_name=show_name,
+        episode=episode,
+        overwrite=overwrite,
+        allow_implicit_in_place=allow_implicit_in_place,
+        explicit_mkv_title=explicit_mkv_title,
+        check_output_conflicts=check_output_conflicts,
+        _target_info=_target_info,
+        _donor_info=_donor_info,
+        _selection=_selection,
+        _warn_options=_warn_options,
+        _emit_tpp_warning=False,
+    )
+    return plan
+
+
+def execute_mux_plan(
+    plan: MuxPlan,
+    options: MuxOptions | None = None,
+    *,
+    overwrite: bool | None = None,
+    muxing_application: str | None = None,
+) -> Path:
+    """Execute a previously built ``MuxPlan``."""
+    options = options or MuxOptions()
+    if plan.mode == "in_place":
+        return edit_metadata_in_place(
+            plan.target,
+            plan.tracks,
+            normalize_names=options.transforms.normalize_track_names,
+            fix_tags=options.transforms.fix_tags,
+            title=plan.mkv_title,
+            muxing_application=muxing_application,
+            treat_enm_as_english=options.treat_enm_as_english,
+        )
+
+    resolved_outfile = plan.output
+    allow_overwrite = plan.will_overwrite if overwrite is None else overwrite
+    if resolved_outfile.exists() and not allow_overwrite:
+        raise FileExistsError(f"output already exists: {resolved_outfile}")
+    resolved_outfile.parent.mkdir(parents=True, exist_ok=True)
+    mux_outfile = resolved_outfile
+    replace_output = False
+    if resolved_outfile.exists():
+        mux_outfile = resolved_outfile.with_name(f".{resolved_outfile.stem}.muxtools-styx-tmp{resolved_outfile.suffix}")
+        if mux_outfile.exists():
+            raise FileExistsError(f"temporary output already exists: {mux_outfile}")
+        replace_output = True
+
+    inputs = build_mux_inputs_from_plan(plan, options)
+    result = Path(mux(*inputs, outfile=mux_outfile))
+    if replace_output:
+        return result.replace(resolved_outfile)
+    return result
+
+
 def process_mux(
     target: Path,
     *,
@@ -232,72 +476,36 @@ def process_mux(
     _target_info: ParsedFile | None = None,
     _donor_info: ParsedFile | None = None,
     _selection: Selection | None = None,
+    _plan: MuxPlan | None = None,
     _warn_options: bool = True,
 ) -> Path:
     options = options or MuxOptions()
-    target = _existing_file(target, "target")
-    donor = _existing_file(donor, "donor") if donor is not None else None
-    if options.transforms.tpp:
-        python_warn("TPP is not implemented; the option is currently a no-op.", stacklevel=2)
-
-    target_info = _target_info if _target_info is not None else ParsedFile.from_file(target, process_mux)
-    donor_info = _donor_info if _donor_info is not None else (ParsedFile.from_file(donor, process_mux) if donor is not None else None)
-    selection = (
-        _selection
-        if _selection is not None
-        else select_tracks(
-            target_info,
-            donor_info,
-            options,
-            target_supplemental_info=supplemental_info,
-            donor_supplemental_info=donor_supplemental_info,
-            warn_unused=_warn_options,
-        )
-    )
-    if can_edit_in_place(options, donor, outfile, target, allow_implicit_in_place=allow_implicit_in_place):
-        if target.suffix.casefold() != ".mkv":
-            raise ValueError("in-place metadata editing requires an MKV input")
-        container = target_info.container_info.raw_mkvmerge
-        muxing_application = container.properties.muxing_application if container and container.properties else None
-        if explicit_mkv_title is not None:
-            resolved_title = explicit_mkv_title or None
-        elif options.transforms.fix_tags:
-            setup_title = str(get_setup_attr("mkv_title_naming", ""))
-            resolved_title = _resolve_setup_tokens(setup_title, clean=True) if setup_title else None
-        else:
-            resolved_title = None
-        return edit_metadata_in_place(
+    if _plan is not None:
+        plan = _plan
+        target_info = _target_info
+        if options.transforms.tpp:
+            python_warn("TPP is not implemented; the option is currently a no-op.", stacklevel=2)
+    else:
+        plan, target_info, _, _ = _prepare_mux_plan(
             target,
-            (*selection.video, *selection.audio, *selection.subtitles),
-            normalize_names=options.transforms.normalize_track_names,
-            fix_tags=options.transforms.fix_tags,
-            title=resolved_title,
-            muxing_application=muxing_application,
-            treat_enm_as_english=options.treat_enm_as_english,
+            donor=donor,
+            supplemental_info=supplemental_info,
+            donor_supplemental_info=donor_supplemental_info,
+            options=options,
+            outfile=outfile,
+            overwrite=overwrite,
+            allow_implicit_in_place=allow_implicit_in_place,
+            explicit_mkv_title=explicit_mkv_title,
+            check_output_conflicts=True,
+            _target_info=_target_info,
+            _donor_info=_donor_info,
+            _selection=_selection,
+            _warn_options=_warn_options,
+            _emit_tpp_warning=True,
         )
-
-    resolved_outfile = (
-        _resolve_explicit_output(outfile, target_info, selection) if outfile is not None else resolve_setup_output(target_info, selection)
-    )
-    if resolved_outfile == target:
-        if can_edit_in_place(options, donor, target, target, allow_implicit_in_place=False):
-            raise ValueError("output resolves to the input file; omit --out-dir/--out-name or pass -o matching the input to edit in place")
-        raise ValueError("output may equal the input only when using fix_tags and/or normalize_track_names without other policies")
-    if donor is not None and resolved_outfile == donor:
-        raise ValueError("output cannot overwrite the donor file")
-    if resolved_outfile.exists() and not overwrite:
-        raise FileExistsError(f"output already exists: {resolved_outfile}")
-    resolved_outfile.parent.mkdir(parents=True, exist_ok=True)
-    mux_outfile = resolved_outfile
-    replace_output = False
-    if resolved_outfile.exists():
-        mux_outfile = resolved_outfile.with_name(f".{resolved_outfile.stem}.muxtools-styx-tmp{resolved_outfile.suffix}")
-        if mux_outfile.exists():
-            raise FileExistsError(f"temporary output already exists: {mux_outfile}")
-        replace_output = True
-
-    inputs = build_mux_inputs(selection, options)
-    result = Path(mux(*inputs, outfile=mux_outfile))
-    if replace_output:
-        return result.replace(resolved_outfile)
-    return result
+    muxing_application: str | None = None
+    if plan.mode == "in_place" and target_info is not None:
+        container_info = getattr(target_info, "container_info", None)
+        container = getattr(container_info, "raw_mkvmerge", None)
+        muxing_application = container.properties.muxing_application if container and container.properties else None
+    return execute_mux_plan(plan, options, overwrite=overwrite, muxing_application=muxing_application)
