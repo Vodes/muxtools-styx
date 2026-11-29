@@ -213,7 +213,11 @@ def scan_media_files(root: str | Path) -> list[Path]:
 
 
 def _index_episode_paths(
-    paths: Iterable[Path], offset: int = 0, *, season_override: int | None = None
+    paths: Iterable[Path],
+    offset: int = 0,
+    *,
+    season_override: int | None = None,
+    ignore_season: bool = False,
 ) -> tuple[dict[EpisodeKey, list[Path]], list[Path]]:
     indexed: dict[EpisodeKey, list[Path]] = {}
     unknown: list[Path] = []
@@ -223,25 +227,47 @@ def _index_episode_paths(
             unknown.append(path)
             continue
         shifted = key.apply_offset(offset) if offset else key
-        if season_override is not None:
+        if ignore_season:
+            shifted = EpisodeKey(shifted.number, None, shifted.raw)
+        elif season_override is not None:
             shifted = EpisodeKey(shifted.number, season_override, shifted.raw)
         indexed.setdefault(shifted, []).append(path)
     return indexed, unknown
 
 
 def match_episode_paths(
-    donor_paths: Iterable[str | Path], target_paths: Iterable[str | Path], offset: int = 0, *, donor_season: int | None = None
+    donor_paths: Iterable[str | Path],
+    target_paths: Iterable[str | Path],
+    offset: int = 0,
+    *,
+    donor_season: int | None = None,
+    target_season: int | None = None,
+    ignore_season: bool = False,
 ) -> tuple[list[PairMatch], list[Path], list[Path], dict[str, list[Path]], dict[str, list[Path]]]:
     """Match donor files to targets by season/episode.
 
-    The offset and season override are applied only to donor keys. The five-tuple
-    return is kept simple for callers that need to render detailed diagnostics.
+    The offset applies only to donor keys. Season overrides apply to their
+    respective side, while ``ignore_season`` strips season numbers from both
+    sides (still rejecting duplicate episode numbers as ambiguous).
     """
 
+    if ignore_season and (donor_season is not None or target_season is not None):
+        raise ValueError("ignore_season cannot be combined with donor_season or target_season")
     if donor_season is not None and donor_season < 0:
         raise ValueError("donor_season must be non-negative")
-    donor_index, donor_unknown = _index_episode_paths((Path(path) for path in donor_paths), offset, season_override=donor_season)
-    target_index, target_unknown = _index_episode_paths(Path(path) for path in target_paths)
+    if target_season is not None and target_season < 0:
+        raise ValueError("target_season must be non-negative")
+    donor_index, donor_unknown = _index_episode_paths(
+        (Path(path) for path in donor_paths),
+        offset,
+        season_override=donor_season,
+        ignore_season=ignore_season,
+    )
+    target_index, target_unknown = _index_episode_paths(
+        (Path(path) for path in target_paths),
+        season_override=target_season,
+        ignore_season=ignore_season,
+    )
     matches: list[PairMatch] = []
     unmatched_donor = list(donor_unknown)
     unmatched_target = list(target_unknown)

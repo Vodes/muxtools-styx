@@ -85,6 +85,30 @@ def test_donor_season_override_rejects_negative_season() -> None:
         match_episode_paths([], [], donor_season=-1)
 
 
+def test_target_season_and_ignore_season_matching() -> None:
+    target = Path("Fool Night E01 [1080p][E-AC-3][GerJapDub][GerEngSub][Web-DL].mkv")
+    donor_s1 = Path("Fool.Night.S01E01.1080p.NF.WEB-DL.DUAL-ToonsHub.mkv")
+    donor_s2 = Path("Fool.Night.S02E01.1080p.NF.WEB-DL.DUAL-ToonsHub.mkv")
+
+    # target_season picks the matching season out of a multi-season donor set.
+    matches, unused, unmatched, amb_d, amb_t = match_episode_paths([donor_s1, donor_s2], [target], target_season=1)
+    assert len(matches) == 1 and matches[0].episode == EpisodeKey(1, 1) and matches[0].donor == donor_s1
+    assert unused == [donor_s2] and not unmatched and not amb_d and not amb_t
+
+    # ignore_season matches seasonless target against S01 donor, while still flagging multi-season ambiguity.
+    matches, unused, unmatched, amb_d, amb_t = match_episode_paths([donor_s1], [target], ignore_season=True)
+    assert len(matches) == 1 and matches[0].episode == EpisodeKey(1, None)
+    assert not unused and not unmatched and not amb_d and not amb_t
+
+    matches, _, _, amb_d, _ = match_episode_paths([donor_s1, donor_s2], [target], ignore_season=True)
+    assert not matches and amb_d == {"01": [donor_s1, donor_s2]}
+
+    with pytest.raises(ValueError, match="ignore_season cannot be combined"):
+        match_episode_paths([donor_s1], [target], donor_season=1, ignore_season=True)
+    with pytest.raises(ValueError, match="target_season must be non-negative"):
+        match_episode_paths([donor_s1], [target], target_season=-1)
+
+
 @dataclass
 class Track:
     language: str

@@ -118,11 +118,17 @@ def _discover_batch(
     *,
     donor_dir: str | Path | None = None,
     donor_season: int | None = None,
+    target_season: int | None = None,
+    ignore_season: bool = False,
     episode_offset: int = 0,
     skip_unmatched: bool = False,
 ) -> BatchPreflight:
     if donor_season is not None and donor_dir is None:
         raise ValueError("donor_season requires a donor directory")
+    if ignore_season and (donor_season is not None or target_season is not None):
+        raise ValueError("ignore_season cannot be combined with donor_season or target_season")
+    if target_season is not None and target_season < 0:
+        raise ValueError("target_season must be non-negative")
     if episode_offset != 0 and donor_dir is None:
         warn("episode_offset is ignored without a donor directory.", preflight_batch)
 
@@ -132,7 +138,7 @@ def _discover_batch(
     donors = scan_media_files(donor_root) if donor_root is not None else []
 
     if donor_root is None:
-        target_index, unknown_targets = _index_episode_paths(targets)
+        target_index, unknown_targets = _index_episode_paths(targets, season_override=target_season, ignore_season=ignore_season)
         parse_failures = tuple(unknown_targets)
         ambiguous_targets = {key.label(): tuple(paths) for key, paths in target_index.items() if len(paths) > 1}
         matches = tuple(BatchMatch(episode=key, target=paths[0]) for key, paths in target_index.items() if len(paths) == 1)
@@ -141,7 +147,12 @@ def _discover_batch(
         unused_donors: tuple[Path, ...] = ()
     else:
         pairs, unused_donor, unmatched_target, ambiguous_donor, ambiguous_target = match_episode_paths(
-            donors, targets, episode_offset, donor_season=donor_season
+            donors,
+            targets,
+            episode_offset,
+            donor_season=donor_season,
+            target_season=target_season,
+            ignore_season=ignore_season,
         )
         matches = tuple(BatchMatch(episode=pair.episode, target=pair.target, donor=pair.donor) for pair in pairs)
         unmatched_targets = tuple(unmatched_target)
@@ -196,6 +207,8 @@ def preflight_batch(
     *,
     donor_dir: str | Path | None = None,
     donor_season: int | None = None,
+    target_season: int | None = None,
+    ignore_season: bool = False,
     episode_offset: int = 0,
     skip_unmatched: bool = False,
     output_dir: str | Path | None = None,
@@ -214,6 +227,8 @@ def preflight_batch(
         target_dir,
         donor_dir=donor_dir,
         donor_season=donor_season,
+        target_season=target_season,
+        ignore_season=ignore_season,
         episode_offset=episode_offset,
         skip_unmatched=skip_unmatched,
     )
@@ -239,6 +254,8 @@ def process_batch(
     *,
     donor_dir: str | Path | None = None,
     donor_season: int | None = None,
+    target_season: int | None = None,
+    ignore_season: bool = False,
     supplemental_info: str | None = None,
     donor_supplemental_info: str | None = None,
     episode_offset: int = 0,
@@ -284,6 +301,8 @@ def process_batch(
         target_dir,
         donor_dir=donor_dir,
         donor_season=donor_season,
+        target_season=target_season,
+        ignore_season=ignore_season,
         episode_offset=episode_offset,
         skip_unmatched=skip_unmatched,
     )
