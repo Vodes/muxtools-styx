@@ -1,21 +1,26 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
+from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from muxtools import (
     GJM_GANDHI_PRESET,
+    ABCTimestamps,
     ASSHeader,
     FontFile,
     MKVExtract,
+    OutOfBoundsMode,
     PathLike,
     SubFile,
     SubTrack,
     collect_fonts,
     edit_style,
     gandhi_default,
+    get_executable,
     get_workdir,
     warn,
 )
@@ -23,9 +28,11 @@ from muxtools import (
 from .metadata import FixedMetadata
 from .plan import AttachmentPlan, TrackPlan
 from .selection import SelectedTrack, canonical_languages, is_cc_or_sdh, matches_any_language
+from .sync import load_video_timestamps_from_file
 
 _FONT_SUFFIXES = frozenset({".ttf", ".otf", ".ttc", ".otc"})
 _MKV_SUFFIXES = frozenset({".mkv", ".webm", ".mka", ".mks"})
+_ORIGINAL_FROM_MKV = SubFile.from_mkv
 
 
 def _replace_unknown_styles(subtitle: SubFile) -> None:
@@ -93,11 +100,50 @@ def _file_sha256(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _restyle_planned_tracks(
-    restyle_tracks: list[TrackPlan],
+def _extract_planned_subtitles(planned_subs: list[TrackPlan]) -> dict[tuple[Path, int], SubFile]:
+    grouped: dict[Path, list[TrackPlan]] = defaultdict(list)
+    for planned in planned_subs:
+        grouped[planned.source_file].append(planned)
+
+    extracted: dict[tuple[Path, int], SubFile] = {}
+    can_batch = SubFile.from_mkv == _ORIGINAL_FROM_MKV
+    for source, group in grouped.items():
+        if can_batch and len(group) > 1 and source.is_file() and source.suffix.casefold() in _MKV_SUFFIXES:
+            workdir = Path(get_workdir())
+            workdir.mkdir(parents=True, exist_ok=True)
+            source_key = hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:12]
+            targets = [(planned, workdir / f"{source.stem}-{source_key}_{planned.index}.ass") for planned in group]
+            command = [
+                get_executable("mkvextract"),
+                str(source),
+                "tracks",
+                *(f"{planned.mkvmerge_id}:{out}" for planned, out in targets),
+            ]
+            proc = subprocess.run(command, capture_output=True, text=True, check=False)
+            if proc.returncode not in (0, 1) or any(not out.is_file() for _, out in targets):
+                detail = (proc.stderr or proc.stdout).strip()
+                raise RuntimeError(f"mkvextract failed extracting ASS tracks from '{source.name}': {detail}")
+            for planned, out in targets:
+                # mkvextract writes container timestamps into ASS events; keep container_delay=0.
+                extracted[(planned.source_file, planned.index)] = SubFile(out, container_delay=0, source=source)
+            continue
+
+        for planned in group:
+            # mkvextract writes the container timestamps into ASS events; carrying the
+            # reported container delay into SubTrack would apply it a second time.
+            subtitle = SubFile.from_mkv(planned.source_file, planned.relative_index, preserve_delay=False)
+            _disambiguate_extracted_sub(subtitle, planned.source_file, planned.index)
+            extracted[(planned.source_file, planned.index)] = subtitle
+
+    return extracted
+
+
+def _transform_planned_tracks(
+    planned_subs: list[TrackPlan],
     kept_attachment_sources: set[Path],
     *,
     fix_tags: bool,
+    video_timestamps: ABCTimestamps | None = None,
 ) -> tuple[list[SubTrack], list[FontFile], set[tuple[Path, int]]]:
     tracks: list[SubTrack] = []
     restyled_subs: list[SubFile] = []
@@ -105,32 +151,45 @@ def _restyle_planned_tracks(
     transformed: set[tuple[Path, int]] = set()
     attachment_fonts: dict[Path, list[PathLike]] = {}
 
+    has_restyle = any(planned.will_restyle for planned in planned_subs)
     kept_container_hashes: set[str] = set()
-    if restyle_tracks:
+    if has_restyle:
         for kept_source in kept_attachment_sources:
             attachment_fonts[kept_source] = _extract_font_attachments(kept_source)
             for path in attachment_fonts[kept_source]:
                 if path is not None and (digest := _file_sha256(Path(path))) is not None:
                     kept_container_hashes.add(digest)
 
-    for planned in restyle_tracks:
-        # mkvextract writes the container timestamps into ASS events; carrying the
-        # reported container delay into SubTrack would apply it a second time.
-        subtitle = SubFile.from_mkv(planned.source_file, planned.relative_index, preserve_delay=False)
-        _disambiguate_extracted_sub(subtitle, planned.source_file, planned.index)
-        subtitle.unfuck_cr(
-            alt_styles=["overlap", "subtitle-2"],
-            dialogue_styles=["main", "default", "narrator", "narration", "subtitle", "bd dx"],
-        ).purge_macrons()
-        preset = [*GJM_GANDHI_PRESET, edit_style(gandhi_default, "Sign"), edit_style(gandhi_default, "Subtitle")]
-        subtitle.restyle(preset, clean_after=False)
-        _replace_unknown_styles(subtitle)
-        subtitle.clean_styles()
-        _repair_layout_resolution(subtitle)
-        restyled_subs.append(subtitle)
-        if planned.source_file not in attachment_fonts:
-            attachment_fonts[planned.source_file] = _extract_font_attachments(planned.source_file)
-        track_args = ["--hearing-impaired-flag", f"0:{'yes' if planned.final_hearing_impaired else 'no'}"] if fix_tags else None
+    extracted = _extract_planned_subtitles(planned_subs)
+    preset = [*GJM_GANDHI_PRESET, edit_style(gandhi_default, "Sign"), edit_style(gandhi_default, "Subtitle")] if has_restyle else []
+
+    for planned in planned_subs:
+        subtitle = extracted[(planned.source_file, planned.index)]
+        if planned.will_restyle:
+            subtitle.unfuck_cr(
+                alt_styles=["overlap", "subtitle-2"],
+                dialogue_styles=["main", "default", "narrator", "narration", "subtitle", "bd dx"],
+            ).purge_macrons()
+            subtitle.restyle(preset, clean_after=False)
+            _replace_unknown_styles(subtitle)
+            subtitle.clean_styles()
+            _repair_layout_resolution(subtitle)
+            restyled_subs.append(subtitle)
+            if planned.source_file not in attachment_fonts:
+                attachment_fonts[planned.source_file] = _extract_font_attachments(planned.source_file)
+
+        if planned.sync_frames:
+            if video_timestamps is None:
+                raise RuntimeError("cannot shift ASS subtitles without output video timestamps")
+            subtitle.shift(planned.sync_frames, timesource=video_timestamps, oob_mode=OutOfBoundsMode.MAX_TO_ZERO)
+
+        if fix_tags:
+            track_args: list[str] | None = ["--hearing-impaired-flag", f"0:{'yes' if planned.final_hearing_impaired else 'no'}"]
+        elif planned.final_hearing_impaired:
+            track_args = ["--hearing-impaired-flag", "0:yes"]
+        else:
+            track_args = None
+
         output_track = subtitle.to_track(
             planned.final_title or "",
             planned.final_language,
@@ -138,7 +197,8 @@ def _restyle_planned_tracks(
             planned.final_forced,
             args=track_args,
         )
-        output_track.delay += planned.sync_ms
+        if not planned.sync_frames:
+            output_track.delay += planned.sync_ms
         tracks.append(output_track)
         transformed.add((planned.source_file, planned.index))
 
@@ -159,15 +219,24 @@ def transform_planned_subtitles(
     attachments: tuple[AttachmentPlan, ...],
     *,
     fix_tags: bool,
+    video_timestamps: ABCTimestamps | None = None,
 ) -> tuple[list[SubTrack], list[FontFile], set[tuple[Path, int]]]:
     for track in tracks:
         if track.restyle_skipped_reason is not None:
             warn(f"Restyling is unsupported for {track.codec}; keeping subtitle track {track.relative_index} unchanged.", transform_subtitles)
-    restyle_tracks = [track for track in tracks if track.will_restyle]
-    if not restyle_tracks:
+    planned_subs = [track for track in tracks if track.kind == "subtitle" and (track.will_restyle or bool(track.sync_frames))]
+    if not planned_subs:
         return [], [], set()
+
+    resolved_timestamps = video_timestamps
+    if any(track.sync_frames for track in planned_subs) and resolved_timestamps is None:
+        video_track = next((track for track in tracks if track.kind == "video"), None)
+        if video_track is None:
+            raise RuntimeError("cannot shift ASS subtitles without a video track in the mux plan")
+        resolved_timestamps = load_video_timestamps_from_file(video_track.source_file, video_track.index)
+
     kept_attachment_sources = {att.source_file for att in attachments if att.keep_container_attachments}
-    return _restyle_planned_tracks(restyle_tracks, kept_attachment_sources, fix_tags=fix_tags)
+    return _transform_planned_tracks(planned_subs, kept_attachment_sources, fix_tags=fix_tags, video_timestamps=resolved_timestamps)
 
 
 def transform_subtitles(
@@ -230,4 +299,4 @@ def transform_subtitles(
             )
         )
 
-    return _restyle_planned_tracks(restyle_tracks, kept_attachment_sources, fix_tags=fixed is not None)
+    return _transform_planned_tracks(restyle_tracks, kept_attachment_sources, fix_tags=fixed is not None)

@@ -177,15 +177,27 @@ def select_sync_audio_pair(
     return None
 
 
+def load_video_timestamps_from_file(source: Path, track_index: int = 0) -> ABCTimestamps:
+    """Resolve video timestamps for a specific track index via muxtools without writing workdir metadata files."""
+    timestamps = VideoTimestamps.from_video_file(source, track_index)
+    meta = VideoMeta(timestamps.pts_list, timestamps.fps, timestamps.time_scale, str(source.resolve()))
+    return resolve_timesource_and_scale(meta, allow_warn=False, fetch_from_setup=False, caller=load_video_timestamps)
+
+
 def load_video_timestamps(parsed: ParsedFile) -> ABCTimestamps | None:
     """Resolve video timestamps via muxtools without writing workdir metadata files."""
     video_tracks = [track for track in parsed.find_tracks(type=TrackType.VIDEO) if not _is_attached_pic(track)]
     if not video_tracks:
         return None
-    video_track = video_tracks[0]
-    timestamps = VideoTimestamps.from_video_file(parsed.source, video_track.index)
-    meta = VideoMeta(timestamps.pts_list, timestamps.fps, timestamps.time_scale, str(parsed.source.resolve()))
-    return resolve_timesource_and_scale(meta, allow_warn=False, fetch_from_setup=False, caller=load_video_timestamps)
+    return load_video_timestamps_from_file(parsed.source, video_tracks[0].index)
+
+
+def ms_to_nearest_frames(timestamps: ABCTimestamps, offset_ms: float) -> int | None:
+    """Convert a signed millisecond offset to the nearest non-zero integer frame count."""
+    if offset_ms == 0.0:
+        return None
+    frames = round(ms_to_fractional_frames(timestamps, offset_ms))
+    return frames if frames != 0 else None
 
 
 def ms_to_fractional_frames(timestamps: ABCTimestamps, offset_ms: float) -> float:
@@ -714,9 +726,11 @@ __all__ = [
     "format_sync_plan",
     "frames_to_canonical_ms",
     "load_video_timestamps",
+    "load_video_timestamps_from_file",
     "match_known_offset",
     "measure_audio_offset",
     "ms_to_fractional_frames",
+    "ms_to_nearest_frames",
     "resolve_auto_sync",
     "resolve_sync_plan",
     "select_sync_audio_pair",

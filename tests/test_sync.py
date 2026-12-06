@@ -528,6 +528,8 @@ def test_end_to_end_auto_sync_mux_and_preview(tmp_path: Path) -> None:
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
         "Style: Default,Arial,18,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n"
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,Template comment at zero\n"
+        "Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,Clamped intro line\n"
         "Dialogue: 0,0:00:02.00,0:00:09.00,Default,,0,0,0,,Sync test line\n",
         encoding="utf-8",
     )
@@ -550,10 +552,31 @@ def test_end_to_end_auto_sync_mux_and_preview(tmp_path: Path) -> None:
     assert plan.sync.applied_sub_ms == -1001
     assert plan.sync.reference_audio_language == "ja"
     assert plan.sync.synced_audio_language == "ja"
+    planned_sub = next(t for t in plan.tracks if t.kind == "subtitle")
+    assert planned_sub.sync_frames == -24
+    assert planned_sub.sync_ms == -1001
+    assert "shift=-24f" in format_mux_plan(plan)
     assert not out_mkv.exists()
 
     produced = execute_mux_plan(plan, opts)
     assert produced == out_mkv.resolve() and produced.is_file()
+
+    muxed_info = ParsedFile.from_file(produced)
+    muxed_subs = muxed_info.find_tracks(type=TrackType.SUB)
+    assert len(muxed_subs) == 1
+    assert muxed_subs[0].container_delay == 0
+
+    extracted_ass = tmp_path / "extracted.ass"
+    subprocess.run(
+        [get_executable("mkvextract"), str(produced), "tracks", f"{muxed_subs[0].index}:{extracted_ass}"],
+        check=True,
+        capture_output=True,
+    )
+    extracted_text = extracted_ass.read_text(encoding="utf-8-sig")
+    # -24 frames at 24000/1001 fps snaps 0:00:02.00 (frame 48) -> frame 24 (0:00:00.98 midpoint),
+    # 0:00:09.00 (frame 216) -> frame 192 (0:00:07.99 midpoint), and clamps 0:00:00.50 -> 0:00:00.00.
+    assert "Dialogue: 0,0:00:00.00,0:00:00.98,Default,,0,0,0,,Clamped intro line" in extracted_text
+    assert "Dialogue: 0,0:00:00.98,0:00:07.99,Default,,0,0,0,,Sync test line" in extracted_text
 
     preview_mp4 = tmp_path / "preview.mp4"
     preview = render_mux_preview(
@@ -569,6 +592,7 @@ def test_end_to_end_auto_sync_mux_and_preview(tmp_path: Path) -> None:
     assert preview.audio.source == "donor" and preview.audio.final_language == "de"
     assert preview.audio_sync_ms == -1001
     assert preview.sub_sync_ms == -1001
+    assert preview.sub_sync_frames == -24
     assert preview.burned_subtitles is True
     assert preview.restyled_subtitles is False
 
@@ -596,3 +620,117 @@ def test_end_to_end_auto_sync_mux_and_preview(tmp_path: Path) -> None:
     assert single_preview.output == single_preview_mp4.resolve() and single_preview_mp4.is_file()
     assert single_preview.burned_subtitles is True
     assert single_preview.restyled_subtitles is True
+
+
+def test_manual_sub_sync_ass_shift_fallback_and_attachments(tmp_path: Path) -> None:
+    target = tmp_path / "target.mkv"
+    donor_base = tmp_path / "donor_base.mkv"
+    donor = tmp_path / "donor.mkv"
+    _make_synthetic_mkv(target, lead_in_seconds=0.0, include_german=False)
+    _make_synthetic_mkv(donor_base, lead_in_seconds=0.0, include_german=False)
+
+    ass_de = tmp_path / "de.ass"
+    ass_en = tmp_path / "en.ass"
+    ass_body = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 180\n\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,18,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Manual shift line\n"
+    )
+    ass_de.write_text(ass_body, encoding="utf-8")
+    ass_en.write_text(ass_body, encoding="utf-8")
+    srt_fr = tmp_path / "fr.srt"
+    srt_fr.write_text("1\n00:00:01,000 --> 00:00:03,000\nSRT line\n", encoding="utf-8")
+    dummy_font = tmp_path / "DummyFont.ttf"
+    dummy_font.write_bytes(b"not-a-real-font-but-valid-mkv-attachment")
+
+    mkvmerge = get_executable("mkvmerge")
+    subprocess.run(
+        [
+            mkvmerge,
+            "-o",
+            str(donor),
+            str(donor_base),
+            "--language",
+            "0:deu",
+            str(ass_de),
+            "--language",
+            "0:eng",
+            str(ass_en),
+            "--language",
+            "0:fra",
+            str(srt_fr),
+            "--attachment-mime-type",
+            "application/x-truetype-font",
+            "--attach-file",
+            str(dummy_font),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    # 1) Donor contributes ONLY shifted ASS tracks (no passthrough tracks from donor):
+    #    both ASS tracks are batch-extracted & shifted by +24f, and donor's font attachment is preserved.
+    ass_only_opts = MuxOptions(
+        tracks=TrackOptions(keep_subs_missing_languages=True, remove_unnecessary=True, sub_languages=("de", "en")),
+        sync=SyncOptions(sub_sync=1001),
+    )
+    ass_only_out = tmp_path / "ass_only.mkv"
+    ass_only_plan = plan_mux(target, donor=donor, options=ass_only_opts, outfile=ass_only_out)
+    ass_subs = [t for t in ass_only_plan.tracks if t.kind == "subtitle"]
+    assert len(ass_subs) == 2
+    assert all(t.sync_frames == 24 and t.sync_ms == 1001 for t in ass_subs)
+    donor_att = next(a for a in ass_only_plan.attachments if a.source == "donor")
+    assert donor_att.keep_container_attachments is True and donor_att.container_attachment_count == 1
+
+    produced_ass_only = execute_mux_plan(ass_only_plan, ass_only_opts)
+    probed_ass_only = ParsedFile.from_file(produced_ass_only)
+    assert probed_ass_only.raw_mkvmerge is not None and len(probed_ass_only.raw_mkvmerge.attachments) == 1
+    out_subs = probed_ass_only.find_tracks(type=TrackType.SUB)
+    # First subtitle event is shifted to 0:00:01.98 (1980ms) with no extra +1001ms container delay on top.
+    assert len(out_subs) == 2 and all(s.container_delay == 1980 for s in out_subs)
+
+    extracted = tmp_path / "manual_shifted.ass"
+    subprocess.run(
+        [get_executable("mkvextract"), str(produced_ass_only), "tracks", f"{out_subs[0].index}:{extracted}"],
+        check=True,
+        capture_output=True,
+    )
+    # +24 frames at 24000/1001 fps shifts frame 24..72 -> frame 48..96 (0:00:01.98..0:00:03.98 midpoint).
+    assert "Dialogue: 0,0:00:01.98,0:00:03.98,Default,,0,0,0,,Manual shift line" in extracted.read_text(encoding="utf-8-sig")
+
+    # 2) Non-ASS (SRT) track stays on container delay while ASS tracks use frame shift.
+    mixed_opts = MuxOptions(
+        tracks=TrackOptions(keep_subs_missing_languages=True, keep_non_english=True),
+        sync=SyncOptions(sub_sync=1001),
+    )
+    mixed_plan = plan_mux(target, donor=donor, options=mixed_opts, outfile=tmp_path / "mixed.mkv")
+    by_codec = {t.codec: t for t in mixed_plan.tracks if t.kind == "subtitle"}
+    assert by_codec["ass"].sync_frames == 24
+    assert by_codec["subrip"].sync_frames is None and by_codec["subrip"].sync_ms == 1001
+
+    # 3) Sub-half-frame manual offset (15ms at 23.976fps) rounds to 0 frames -> falls back to container delay.
+    tiny_opts = MuxOptions(
+        tracks=TrackOptions(keep_subs_missing_languages=True, sub_languages=("de",)),
+        sync=SyncOptions(sub_sync=15),
+    )
+    tiny_plan = plan_mux(target, donor=donor, options=tiny_opts, outfile=tmp_path / "tiny.mkv")
+    tiny_sub = next(t for t in tiny_plan.tracks if t.kind == "subtitle")
+    assert tiny_sub.sync_frames is None and tiny_sub.sync_ms == 15
+
+    # 4) Preview with manual sub_sync_override on an ASS track also uses frame shifting.
+    preview_out = tmp_path / "override_preview.mp4"
+    preview_res = render_mux_preview(
+        tiny_plan,
+        tiny_opts,
+        output=preview_out,
+        start_seconds=2.0,
+        duration_seconds=4.0,
+        sub_sync_override=1001,
+        height=360,
+    )
+    assert preview_res.burned_subtitles is True
+    assert preview_res.sub_sync_frames == 24
+    assert preview_res.sub_sync_ms == 1001

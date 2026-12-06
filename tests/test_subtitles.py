@@ -5,9 +5,10 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from muxtools import TrackInfo
+from muxtools import OutOfBoundsMode, TrackInfo
 
 from muxtools_styx import subtitles
+from muxtools_styx.plan import AttachmentPlan, TrackPlan
 from muxtools_styx.selection import SelectedTrack
 
 
@@ -353,3 +354,134 @@ def test_transform_subtitles_skips_duplicate_container_fonts_when_source_keeps_a
         target_source=source,
     )
     assert [font.file for font in fonts] == [system_font]
+
+
+def test_transform_planned_subtitles_shifts_ass_without_container_delay_or_restyle(monkeypatch: pytest.MonkeyPatch) -> None:
+    donor = Path("donor.mkv")
+    video = TrackPlan(
+        source="target",
+        source_file=Path("target.mkv"),
+        kind="video",
+        index=0,
+        mkvmerge_id=0,
+        relative_index=0,
+        codec="h264",
+        original_language="und",
+        final_language="und",
+        original_default=True,
+        final_default=True,
+        original_forced=False,
+        final_forced=False,
+        original_hearing_impaired=False,
+        final_hearing_impaired=False,
+    )
+    shifted_sub = TrackPlan(
+        source="donor",
+        source_file=donor,
+        kind="subtitle",
+        index=3,
+        mkvmerge_id=3,
+        relative_index=0,
+        codec="ass",
+        original_language="en",
+        final_language="en",
+        original_title="English CC",
+        final_title="English CC",
+        original_default=False,
+        final_default=False,
+        original_forced=False,
+        final_forced=False,
+        original_hearing_impaired=True,
+        final_hearing_impaired=True,
+        sync_ms=-1001,
+        sync_frames=-24,
+        will_restyle=False,
+    )
+    shift_calls: list[tuple[int, Any, OutOfBoundsMode]] = []
+    captured_args: list[list[str] | None] = []
+    fake_ts = cast(Any, object())
+
+    class ShiftOnlySub:
+        def unfuck_cr(self, **_kwargs: Any) -> ShiftOnlySub:
+            pytest.fail("shift-only track should not be restyled")
+
+        def shift(self, frames: int, *, timesource: Any, oob_mode: OutOfBoundsMode) -> ShiftOnlySub:
+            shift_calls.append((frames, timesource, oob_mode))
+            return self
+
+        def to_track(self, *_args: Any, args: list[str] | None = None, **_kwargs: Any) -> Any:
+            captured_args.append(args)
+            return SimpleNamespace(delay=0)
+
+    monkeypatch.setattr(subtitles.SubFile, "from_mkv", lambda *_args, **_kwargs: ShiftOnlySub())
+    monkeypatch.setattr(subtitles, "_extract_font_attachments", lambda _source: pytest.fail("should not extract fonts for shift-only"))
+    monkeypatch.setattr(subtitles, "collect_fonts", lambda *_args, **_kwargs: pytest.fail("should not collect fonts for shift-only"))
+
+    tracks, fonts, transformed = subtitles.transform_planned_subtitles(
+        (video, shifted_sub),
+        (AttachmentPlan(source="donor", source_file=donor, keep_container_attachments=True, container_attachment_count=2),),
+        fix_tags=False,
+        video_timestamps=fake_ts,
+    )
+
+    assert shift_calls == [(-24, fake_ts, OutOfBoundsMode.MAX_TO_ZERO)]
+    assert fonts == []
+    assert transformed == {(donor, 3)}
+    assert tracks[0].delay == 0
+    assert captured_args == [["--hearing-impaired-flag", "0:yes"]]
+
+
+def test_transform_planned_subtitles_restyle_and_shift_does_not_double_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    donor = Path("donor.mkv")
+    shifted_and_restyled = TrackPlan(
+        source="donor",
+        source_file=donor,
+        kind="subtitle",
+        index=2,
+        mkvmerge_id=2,
+        relative_index=0,
+        codec="ass",
+        original_language="en",
+        final_language="en",
+        original_title="English",
+        final_title="English",
+        original_default=True,
+        final_default=True,
+        original_forced=False,
+        final_forced=False,
+        original_hearing_impaired=False,
+        final_hearing_impaired=False,
+        sync_ms=1001,
+        sync_frames=24,
+        will_restyle=True,
+    )
+    events: list[str] = []
+    fake_ts = cast(Any, object())
+
+    class RestyleAndShiftSub(_Subtitle):
+        def restyle(self, *_args: Any, **_kwargs: Any) -> RestyleAndShiftSub:
+            events.append("restyle")
+            return self
+
+        def shift(self, frames: int, *, timesource: Any, oob_mode: OutOfBoundsMode) -> RestyleAndShiftSub:
+            assert timesource is fake_ts
+            assert oob_mode is OutOfBoundsMode.MAX_TO_ZERO
+            events.append(f"shift:{frames}")
+            return self
+
+    monkeypatch.setattr(subtitles.SubFile, "from_mkv", lambda *_args, **_kwargs: RestyleAndShiftSub())
+    monkeypatch.setattr(subtitles, "_replace_unknown_styles", lambda _subtitle: None)
+    monkeypatch.setattr(subtitles, "_repair_layout_resolution", lambda _subtitle: None)
+    monkeypatch.setattr(subtitles, "_extract_font_attachments", lambda _source: [])
+    monkeypatch.setattr(subtitles, "collect_fonts", lambda *_args, **_kwargs: [])
+
+    tracks, _, transformed = subtitles.transform_planned_subtitles(
+        (shifted_and_restyled,),
+        (),
+        fix_tags=True,
+        video_timestamps=fake_ts,
+    )
+
+    assert events == ["restyle", "shift:24"]
+    assert transformed == {(donor, 2)}
+    assert tracks[0].delay == 0

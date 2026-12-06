@@ -9,16 +9,17 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from muxtools import ParsedFile, Setup, TrackType, get_executable
+from muxtools import ABCTimestamps, ParsedFile, Setup, TrackType, get_executable
 from pydantic import BaseModel, ConfigDict
 
 from .plan import MuxPlan, TrackPlan
 from .selection import MuxOptions
 from .subtitles import transform_planned_subtitles
-from .sync import SyncPlan, SyncRejectedError
+from .sync import SyncPlan, SyncRejectedError, load_video_timestamps, ms_to_nearest_frames
 
 _BITMAP_SUB_CODECS = frozenset({"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"})
 _ASS_SUB_CODECS = frozenset({"ass", "ssa"})
+_MKV_SUFFIXES = frozenset({".mkv", ".webm", ".mka", ".mks"})
 
 
 class MuxPreviewResult(BaseModel):
@@ -34,6 +35,7 @@ class MuxPreviewResult(BaseModel):
     audio_sync_ms: int = 0
     subtitle: TrackPlan | None = None
     sub_sync_ms: int = 0
+    sub_sync_frames: int | None = None
     burned_subtitles: bool = False
     restyled_subtitles: bool = False
     sync: SyncPlan | None = None
@@ -209,6 +211,22 @@ def render_mux_preview(
     resolved_start, resolved_duration = _resolve_preview_window(video_info, start_seconds, duration_seconds)
     end_seconds = resolved_start + resolved_duration
 
+    preview_video_ts: ABCTimestamps | None = None
+    effective_sub_frames: int | None = None
+    if chosen_sub is not None and chosen_sub.codec.casefold() == "ass" and chosen_sub.source_file.suffix.casefold() in _MKV_SUFFIXES:
+        if sub_sync_override is not None:
+            if sub_sync_override != 0:
+                preview_video_ts = load_video_timestamps(video_info)
+                if preview_video_ts is not None:
+                    effective_sub_frames = ms_to_nearest_frames(preview_video_ts, float(sub_sync_override))
+        elif plan.sync is not None and plan.sync.status == "rejected":
+            if effective_sub_sync != 0:
+                preview_video_ts = load_video_timestamps(video_info)
+                if preview_video_ts is not None:
+                    effective_sub_frames = ms_to_nearest_frames(preview_video_ts, float(effective_sub_sync))
+        else:
+            effective_sub_frames = chosen_sub.sync_frames
+
     mkvmerge = get_executable("mkvmerge")
     ffmpeg = get_executable("ffmpeg")
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -217,24 +235,39 @@ def render_mux_preview(
         tmp_dir = Path(tmp_str)
         clip_mkv = tmp_dir / "clip.mkv"
 
-        restyled_sub_file: Path | None = None
-        restyled_fonts: list[Path] = []
+        transformed_sub_file: Path | None = None
+        transformed_fonts: list[Path] = []
         restyled = False
-        if chosen_sub is not None and chosen_sub.will_restyle:
-            work_dir = tmp_dir / "restyle"
+        shifted_sub = False
+        source_keep_attachments: set[Path] = set()
+        if chosen_sub is not None and (chosen_sub.will_restyle or bool(effective_sub_frames)):
+            work_dir = tmp_dir / "subs"
             work_dir.mkdir(parents=True, exist_ok=True)
+            preview_sub_plan = chosen_sub.model_copy(
+                update={
+                    "sync_ms": effective_sub_sync,
+                    "sync_frames": effective_sub_frames,
+                }
+            )
+            if effective_sub_frames and preview_video_ts is None:
+                preview_video_ts = load_video_timestamps(video_info)
             with _isolated_setup_workdir(work_dir):
                 # Passing empty attachments makes transform_planned_subtitles collect all required fonts
-                # (system/Gandhi + source container fonts) so the preview MKV stays self-contained.
+                # (system/Gandhi + source container fonts) when restyling so the preview MKV stays self-contained.
                 sub_tracks, font_files, _ = transform_planned_subtitles(
-                    (chosen_sub,),
+                    (chosen_video, preview_sub_plan),
                     (),
                     fix_tags=mux_options.transforms.fix_tags,
+                    video_timestamps=preview_video_ts,
                 )
             if sub_tracks:
-                restyled_sub_file = Path(sub_tracks[0].file)
-                restyled_fonts = [Path(font.file) for font in font_files if Path(font.file).is_file()]
-                restyled = True
+                transformed_sub_file = Path(sub_tracks[0].file)
+                restyled = chosen_sub.will_restyle
+                shifted_sub = bool(effective_sub_frames)
+                if restyled:
+                    transformed_fonts = [Path(font.file) for font in font_files if Path(font.file).is_file()]
+                else:
+                    source_keep_attachments.add(chosen_sub.source_file)
 
         # Group passthrough selections by source file so single-file previews pass the input once.
         source_order: list[Path] = []
@@ -252,9 +285,11 @@ def render_mux_preview(
         _register_source(chosen_audio.source_file)
         source_audio[chosen_audio.source_file].append((chosen_audio.mkvmerge_id, effective_audio_sync))
 
-        if chosen_sub is not None and restyled_sub_file is None:
+        if chosen_sub is not None and transformed_sub_file is None:
             _register_source(chosen_sub.source_file)
             source_sub[chosen_sub.source_file].append((chosen_sub.mkvmerge_id, effective_sub_sync, chosen_sub.codec))
+        for attachment_source in source_keep_attachments:
+            _register_source(attachment_source)
 
         mkv_cmd: list[str] = [
             mkvmerge,
@@ -284,7 +319,7 @@ def render_mux_preview(
             else:
                 mkv_cmd.append("--no-audio")
 
-            keep_source_attachments = False
+            keep_source_attachments = source_path in source_keep_attachments
             if s_entries:
                 mkv_cmd.extend(("--subtitle-tracks", ",".join(str(tid) for tid, _, _ in s_entries)))
                 for tid, sync_ms, codec in s_entries:
@@ -299,11 +334,11 @@ def render_mux_preview(
                 mkv_cmd.append("--no-attachments")
             mkv_cmd.extend(("--no-chapters", "--no-global-tags", str(source_path)))
 
-        if restyled_sub_file is not None:
-            if effective_sub_sync != 0:
+        if transformed_sub_file is not None:
+            if not shifted_sub and effective_sub_sync != 0:
                 mkv_cmd.extend(("--sync", f"0:{effective_sub_sync}"))
-            mkv_cmd.append(str(restyled_sub_file))
-            for font_path in restyled_fonts:
+            mkv_cmd.append(str(transformed_sub_file))
+            for font_path in transformed_fonts:
                 mkv_cmd.extend(("--attach-file", str(font_path)))
 
         mkv_proc = subprocess.run(mkv_cmd, capture_output=True, text=True, check=False)
@@ -385,6 +420,7 @@ def render_mux_preview(
         audio_sync_ms=effective_audio_sync,
         subtitle=chosen_sub if burned else None,
         sub_sync_ms=effective_sub_sync if burned and chosen_sub is not None else 0,
+        sub_sync_frames=effective_sub_frames if burned and chosen_sub is not None else None,
         burned_subtitles=burned,
         restyled_subtitles=burned and restyled,
         sync=plan.sync,

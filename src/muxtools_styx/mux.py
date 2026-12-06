@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import os
 import re
+import tempfile
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from warnings import warn as python_warn
 
-from muxtools import ParsedFile, Premux, TrackType, apply_dynamic_tokens, get_setup_attr, get_setup_dir, mux
+from muxtools import ABCTimestamps, ParsedFile, Premux, Setup, TrackType, apply_dynamic_tokens, get_setup_attr, get_setup_dir, mux
 from muxtools.muxing.muxer import clean_name
 
 from .metadata import edit_metadata_in_place, planned_metadata_arguments
@@ -18,9 +21,17 @@ from .selection import (
     select_tracks,
 )
 from .subtitles import transform_planned_subtitles
-from .sync import SyncRejectedError, resolve_sync_plan
+from .sync import SyncRejectedError, load_video_timestamps, resolve_sync_plan
 
 _UNRESOLVED_TOKEN_RE = re.compile(r"\$[A-Za-z0-9_]+\$")
+_MKV_SUFFIXES = frozenset({".mkv", ".webm", ".mka", ".mks"})
+
+
+def _try_load_video_timestamps(parsed: ParsedFile) -> ABCTimestamps | None:
+    try:
+        return load_video_timestamps(parsed)
+    except Exception:  # noqa: BLE001 - fall back to container delay when timestamps cannot be probed.
+        return None
 
 
 def _existing_file(path: Path, label: str) -> Path:
@@ -58,7 +69,10 @@ def build_mux_inputs_from_plan(plan: MuxPlan, options: MuxOptions) -> list[Any]:
     transformed_tracks: list[Any] = []
     fonts: list[Any] = []
     transformed: set[tuple[Path, int]] = set()
-    if options.transforms.restyle_subs:
+    needs_sub_transform = options.transforms.restyle_subs or any(
+        item.kind == "subtitle" and (item.will_restyle or bool(item.sync_frames)) for item in plan.tracks
+    )
+    if needs_sub_transform:
         transformed_tracks, fonts, transformed = transform_planned_subtitles(
             plan.tracks,
             plan.attachments,
@@ -69,7 +83,8 @@ def build_mux_inputs_from_plan(plan: MuxPlan, options: MuxOptions) -> list[Any]:
     source_file_ids: dict[Path, int] = {}
     for source, planned_tracks in grouped.items():
         passthrough = [item for item in planned_tracks if (item.source_file, item.index) not in transformed]
-        if not passthrough and source != plan.chapter_source:
+        keep_attachments = attachment_keep.get(source, False)
+        if not passthrough and source != plan.chapter_source and not keep_attachments:
             continue
         arguments: list[str] = ["--no-global-tags"]
         arguments.extend(_planned_sync_arguments(passthrough))
@@ -87,7 +102,7 @@ def build_mux_inputs_from_plan(plan: MuxPlan, options: MuxOptions) -> list[Any]:
                 video=_planned_track_ids(passthrough, "video"),
                 audio=_planned_track_ids(passthrough, "audio"),
                 subtitles=_planned_track_ids(passthrough, "subtitle"),
-                keep_attachments=attachment_keep.get(source, False),
+                keep_attachments=keep_attachments,
                 keep_chapters=source == plan.chapter_source,
                 mkvmerge_args=arguments,
                 assume_absolute=True,
@@ -371,6 +386,22 @@ def _prepare_mux_plan(
     if sync_plan is not None and sync_plan.status == "rejected":
         warnings.append(f"Auto-sync rejected: {sync_plan.reason or 'offset did not match a known canonical shift'}")
 
+    manual_ass_sub_sync = (
+        sync_plan is not None
+        and sync_plan.mode == "manual"
+        and sync_plan.applied_sub_ms != 0
+        and synced_file is not None
+        and any(
+            item.source_file == synced_file and item.track.codec_name.casefold() == "ass" and item.source_file.suffix.casefold() in _MKV_SUFFIXES
+            for item in selection.subtitles
+        )
+    )
+    video_timestamps: ABCTimestamps | None = None
+    if manual_ass_sub_sync:
+        video_source_info = donor_info if options.tracks.keep_video else target_info
+        if video_source_info is not None:
+            video_timestamps = _try_load_video_timestamps(video_source_info)
+
     plan = build_mux_plan(
         mode="remux",
         target=target,
@@ -387,6 +418,7 @@ def _prepare_mux_plan(
         target_supplemental_info=supplemental_info,
         donor_supplemental_info=donor_supplemental_info,
         sync_plan=sync_plan,
+        video_timestamps=video_timestamps,
         warnings=tuple(warnings),
     )
     return plan, target_info, donor_info, selection
@@ -440,6 +472,26 @@ def plan_mux(
     return plan
 
 
+@contextmanager
+def _ensure_setup_workdir(plan: MuxPlan):
+    if "vof_setup" in os.environ:
+        yield
+        return
+    with tempfile.TemporaryDirectory(prefix="muxtools-styx-work-") as tmp_str:
+        try:
+            Setup(
+                episode=plan.episode or "01",
+                show_name=plan.show_name or "Show",
+                out_dir=str(plan.output.parent),
+                work_dir=tmp_str,
+                mkv_title_naming=plan.mkv_title or "",
+                clean_work_dirs=False,
+            )
+            yield
+        finally:
+            os.environ.pop("vof_setup", None)
+
+
 def execute_mux_plan(
     plan: MuxPlan,
     options: MuxOptions | None = None,
@@ -475,8 +527,9 @@ def execute_mux_plan(
             raise FileExistsError(f"temporary output already exists: {mux_outfile}")
         replace_output = True
 
-    inputs = build_mux_inputs_from_plan(plan, options)
-    result = Path(mux(*inputs, outfile=mux_outfile))
+    with _ensure_setup_workdir(plan):
+        inputs = build_mux_inputs_from_plan(plan, options)
+        result = Path(mux(*inputs, outfile=mux_outfile))
     if replace_output:
         return result.replace(resolved_outfile)
     return result

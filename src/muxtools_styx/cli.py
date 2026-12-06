@@ -541,9 +541,10 @@ def _format_mux_preview(result: MuxPreviewResult) -> str:
     if result.burned_subtitles and result.subtitle is not None:
         sub_title = f" '{result.subtitle.final_title}'" if result.subtitle.final_title else ""
         restyle_part = ", restyled" if result.restyled_subtitles else ""
+        sync_part = f"shift={result.sub_sync_frames:+d}f" if result.sub_sync_frames else f"sync={result.sub_sync_ms:+d}ms"
         lines.append(
             f"Subtitles: [{result.subtitle.source}] #{result.subtitle.index} ({result.subtitle.final_language}){sub_title}"
-            f" sync={result.sub_sync_ms:+d}ms (burned{restyle_part})"
+            f" {sync_part} (burned{restyle_part})"
         )
     if result.sync is not None:
         lines.extend(format_sync_plan(result.sync))

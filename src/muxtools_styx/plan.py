@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
-from muxtools import ParsedFile, TrackInfo, TrackType
+from muxtools import ABCTimestamps, ParsedFile, TrackInfo, TrackType
 from pydantic import BaseModel, ConfigDict
 
 from .metadata import fixed_metadata
@@ -19,11 +19,13 @@ from .selection import (
     matches_any_language,
     mkvmerge_track_id,
 )
-from .sync import SyncPlan, format_sync_plan
+from .sync import SyncPlan, format_sync_plan, ms_to_nearest_frames
 
 TrackKind = Literal["video", "audio", "subtitle"]
 TrackSource = Literal["target", "donor"]
 MuxMode = Literal["in_place", "remux"]
+
+_MKV_SUFFIXES = frozenset({".mkv", ".webm", ".mka", ".mks"})
 
 
 class TrackPlan(BaseModel):
@@ -48,6 +50,7 @@ class TrackPlan(BaseModel):
     original_hearing_impaired: bool
     final_hearing_impaired: bool
     sync_ms: int = 0
+    sync_frames: int | None = None
     will_restyle: bool = False
     restyle_skipped_reason: str | None = None
 
@@ -145,6 +148,7 @@ def build_mux_plan(
     target_supplemental_info: str | None = None,
     donor_supplemental_info: str | None = None,
     sync_plan: SyncPlan | None = None,
+    video_timestamps: ABCTimestamps | None = None,
     warnings: tuple[str, ...] = (),
 ) -> MuxPlan:
     all_selected = (*selection.video, *selection.audio, *selection.subtitles)
@@ -192,11 +196,17 @@ def build_mux_plan(
             final_title = orig_title
 
         sync_ms = 0
+        sync_frames: int | None = None
         if mode == "remux" and effective_sync is not None and source == effective_sync.synced_source:
             if track.type == TrackType.AUDIO:
                 sync_ms = effective_sync.applied_audio_ms
             elif track.type == TrackType.SUB:
                 sync_ms = effective_sync.applied_sub_ms
+                if sync_ms != 0 and track.codec_name.casefold() == "ass" and item.source_file.suffix.casefold() in _MKV_SUFFIXES:
+                    if effective_sync.applied_frames is not None and effective_sync.applied_frames != 0:
+                        sync_frames = effective_sync.applied_frames
+                    elif video_timestamps is not None:
+                        sync_frames = ms_to_nearest_frames(video_timestamps, float(sync_ms))
 
         will_restyle = False
         restyle_skipped_reason: str | None = None
@@ -237,6 +247,7 @@ def build_mux_plan(
                 original_hearing_impaired=orig_hi,
                 final_hearing_impaired=final_hi,
                 sync_ms=sync_ms,
+                sync_frames=sync_frames,
                 will_restyle=will_restyle,
                 restyle_skipped_reason=restyle_skipped_reason,
             )
@@ -345,7 +356,9 @@ def format_mux_plan(plan: MuxPlan) -> str:
             extras.append("forced")
         if track.final_hearing_impaired:
             extras.append("hi")
-        if track.sync_ms:
+        if track.sync_frames:
+            extras.append(f"shift={track.sync_frames:+d}f")
+        elif track.sync_ms:
             extras.append(f"sync={track.sync_ms:+d}ms")
         if track.will_restyle:
             extras.append("restyle")
