@@ -1,0 +1,5 @@
+# Pinned binaries used for tests, both in CI and locally
+[muxtools.binaries]
+prefer = "local"
+strict = true
+packages = ["mkvtoolnix==102.0", "ffmpeg==9.0.2-r2"]

@@ -1,4 +1,5 @@
 # Specific to this package
+.muxtools/
 _binaries/
 premux/
 _workdir/
