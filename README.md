@@ -22,6 +22,7 @@ The important source-policy flags are:
 - `--keep-subs`: append every donor subtitle.
 - `--keep-subs-missing-languages`: append donor subtitle languages absent from the target.
 - `--keep-non-english`: append non-English donor subtitles.
+- `--prefer-donor-sub-language`: replace target full subtitles of the given language(s) with donor ones when the donor has them.
 - `--discard-new-subs`: remove target subtitles before donor subtitle policy is applied.
 - `--best-audio`: retain one Japanese candidate using the deliberately narrow web-audio preference documented in the source.
 - `--remove-unnecessary`: retain only configured audio/subtitle languages.

@@ -37,6 +37,10 @@ AutoSyncOpt = Annotated[bool, Parameter(help="Detect and snap sync automatically
 AutoSyncToleranceOpt = Annotated[float, Parameter(help="Maximum deviation in frames allowed when snapping to a known offset.")]
 AutoSyncMinScoreOpt = Annotated[float, Parameter(help="Minimum audio correlation standard score required to accept auto-sync.")]
 AutoSyncOffsetOpt = Annotated[tuple[int, ...], Parameter(help="Additional non-negative canonical frame offsets to allow for auto-sync.")]
+PreferDonorSubLangOpt = Annotated[
+    tuple[str, ...],
+    Parameter(help="Subtitle language(s) where donor full subtitles replace target ones when present."),
+]
 
 
 def _configure_json_logging() -> None:
@@ -58,6 +62,7 @@ def _options(
     keep_subs: bool,
     keep_subs_missing_languages: bool,
     keep_non_english: bool,
+    prefer_donor_sub_language: tuple[str, ...],
     discard_new_subs: bool,
     remove_unnecessary: bool,
     audio_language: tuple[str, ...],
@@ -84,6 +89,7 @@ def _options(
             keep_subs=keep_subs,
             keep_subs_missing_languages=keep_subs_missing_languages,
             keep_non_english=keep_non_english,
+            prefer_donor_sub_languages=prefer_donor_sub_language,
             discard_new_subs=discard_new_subs,
             remove_unnecessary=remove_unnecessary,
             audio_languages=audio_language or ("ja", "en", "de"),
@@ -173,6 +179,7 @@ def mux(
     keep_subs: bool = False,
     keep_subs_missing_languages: bool = False,
     keep_non_english: bool = False,
+    prefer_donor_sub_language: PreferDonorSubLangOpt = (),
     discard_new_subs: bool = False,
     remove_unnecessary: bool = False,
     audio_language: tuple[str, ...] = (),
@@ -361,6 +368,7 @@ def batch(
     keep_subs: bool = False,
     keep_subs_missing_languages: bool = False,
     keep_non_english: bool = False,
+    prefer_donor_sub_language: PreferDonorSubLangOpt = (),
     discard_new_subs: bool = False,
     remove_unnecessary: bool = False,
     audio_language: tuple[str, ...] = (),
@@ -468,6 +476,7 @@ def preview(
     keep_subs: bool = False,
     keep_subs_missing_languages: bool = False,
     keep_non_english: bool = False,
+    prefer_donor_sub_language: PreferDonorSubLangOpt = (),
     discard_new_subs: bool = False,
     remove_unnecessary: bool = False,
     audio_language: tuple[str, ...] = (),

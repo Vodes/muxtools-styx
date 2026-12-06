@@ -213,6 +213,7 @@ def can_edit_in_place(
             tracks.keep_subs,
             tracks.keep_subs_missing_languages,
             tracks.keep_non_english,
+            bool(tracks.prefer_donor_sub_languages),
             tracks.discard_new_subs,
             tracks.remove_unnecessary,
         )

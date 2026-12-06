@@ -742,3 +742,140 @@ def test_in_place_explicit_mkv_title_is_not_cleaned_twice(tmp_path: Path, monkey
         explicit_mkv_title=".hack//Sign - 01",
     )
     assert titles == [".hack//Sign - 01"]
+
+
+def test_prefer_donor_sub_languages_replaces_matching_target_full_subs() -> None:
+    target = media(
+        "target.mkv",
+        [
+            Track(0, 0, TrackType.VIDEO, "und"),
+            Track(1, 0, TrackType.AUDIO, "ja"),
+            Track(2, 0, TrackType.SUB, "en", title="English [Fansub]"),
+            Track(3, 1, TrackType.SUB, "de", title="German (CR)"),
+            Track(4, 2, TrackType.SUB, "fr", title="French (CR)"),
+        ],
+    )
+    donor = media(
+        "donor.mkv",
+        [
+            Track(0, 0, TrackType.VIDEO, "und"),
+            Track(1, 0, TrackType.AUDIO, "ja"),
+            Track(2, 0, TrackType.SUB, "en", title="English (CR)"),
+            Track(3, 1, TrackType.SUB, "de", title="German [Fansub]"),
+        ],
+    )
+    result = select_tracks(
+        target,
+        donor,
+        MuxOptions(
+            tracks=TrackOptions(
+                prefer_donor_sub_languages=("de",),
+                remove_unnecessary=True,
+                sub_languages=("en", "de"),
+            )
+        ),
+    )
+    assert [(item.source_file.name, item.track.index, item.track.language) for item in result.subtitles] == [
+        ("target.mkv", 2, "en"),
+        ("donor.mkv", 3, "de"),
+    ]
+    fixed = fixed_metadata(result.subtitles)
+    assert fixed[(target.source, 2)] == ("en", True, False, False)
+    assert fixed[(donor.source, 3)] == ("de", True, False, False)
+
+
+def test_prefer_donor_sub_languages_falls_back_when_donor_lacks_language() -> None:
+    target = media(
+        "target.mkv",
+        [
+            Track(0, 0, TrackType.VIDEO, "und"),
+            Track(1, 0, TrackType.AUDIO, "ja"),
+            Track(2, 0, TrackType.SUB, "en", title="English [Fansub]"),
+            Track(3, 1, TrackType.SUB, "de", title="German (CR)"),
+        ],
+    )
+    donor = media(
+        "donor.mkv",
+        [
+            Track(0, 0, TrackType.VIDEO, "und"),
+            Track(1, 0, TrackType.AUDIO, "ja"),
+            Track(2, 0, TrackType.SUB, "en", title="English (CR)"),
+        ],
+    )
+    result = select_tracks(
+        target,
+        donor,
+        MuxOptions(tracks=TrackOptions(prefer_donor_sub_languages=("de",))),
+    )
+    assert [(item.source_file.name, item.track.index) for item in result.subtitles] == [
+        ("target.mkv", 2),
+        ("target.mkv", 3),
+    ]
+
+
+def test_prefer_donor_sub_languages_preserves_target_companions_and_composes_with_missing_and_enm(tmp_path: Path) -> None:
+    target = media(
+        "target.mkv",
+        [
+            Track(0, 0, TrackType.VIDEO, "und"),
+            Track(1, 0, TrackType.AUDIO, "ja"),
+            Track(2, 1, TrackType.AUDIO, "de"),
+            Track(3, 0, TrackType.SUB, "de", title="Signs", is_forced=True),
+            Track(4, 1, TrackType.SUB, "de", title="German (Official)"),
+            Track(5, 2, TrackType.SUB, "en", title="English (Official)"),
+        ],
+    )
+    donor = media(
+        "donor.mkv",
+        [
+            Track(0, 0, TrackType.VIDEO, "und"),
+            Track(1, 0, TrackType.AUDIO, "ja"),
+            Track(2, 0, TrackType.SUB, "de", title="German [Fansub]"),
+            Track(3, 1, TrackType.SUB, "enm", title="English [Honorifics]"),
+            Track(4, 2, TrackType.SUB, "es", title="Spanish"),
+        ],
+    )
+    result = select_tracks(
+        target,
+        donor,
+        MuxOptions(
+            tracks=TrackOptions(
+                prefer_donor_sub_languages=("de", "en"),
+                keep_subs_missing_languages=True,
+            ),
+            treat_enm_as_english=True,
+        ),
+    )
+    assert [(item.source_file.name, item.track.index) for item in result.subtitles] == [
+        ("target.mkv", 3),
+        ("donor.mkv", 2),
+        ("donor.mkv", 3),
+        ("donor.mkv", 4),
+    ]
+
+    without_enm = select_tracks(
+        target,
+        donor,
+        MuxOptions(
+            tracks=TrackOptions(prefer_donor_sub_languages=("en",)),
+            treat_enm_as_english=False,
+        ),
+    )
+    assert [(item.source_file.name, item.track.index) for item in without_enm.subtitles] == [
+        ("target.mkv", 3),
+        ("target.mkv", 4),
+        ("target.mkv", 5),
+    ]
+
+    with pytest.raises(ValueError, match="requires a donor"):
+        select_tracks(target, None, MuxOptions(tracks=TrackOptions(prefer_donor_sub_languages=("de",))))
+
+    assert not mux_module.can_edit_in_place(
+        MuxOptions(
+            tracks=TrackOptions(prefer_donor_sub_languages=("de",)),
+            transforms=TransformOptions(fix_tags=True),
+        ),
+        None,
+        None,
+        tmp_path / "target.mkv",
+    )

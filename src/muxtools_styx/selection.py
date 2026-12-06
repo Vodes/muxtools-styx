@@ -35,6 +35,7 @@ class TrackOptions:
     keep_subs: bool = False
     keep_subs_missing_languages: bool = False
     keep_non_english: bool = False
+    prefer_donor_sub_languages: tuple[str, ...] = ()
     discard_new_subs: bool = False
     remove_unnecessary: bool = False
     audio_languages: tuple[str, ...] = ("ja", "en", "de")
@@ -258,6 +259,7 @@ def validate_options(
         tracks.keep_subs,
         tracks.keep_subs_missing_languages,
         tracks.keep_non_english,
+        bool(tracks.prefer_donor_sub_languages),
         options.sync.audio_sync != 0,
         options.sync.sub_sync != 0,
         options.sync.auto_sync,
@@ -339,6 +341,22 @@ def select_tracks(
             introduced_langs = {canonical_language(item.track) for item in introduced_audio}
             audio.extend(introduced_audio)
 
+        preferred_sub_languages = canonical_languages(policy.prefer_donor_sub_languages)
+        donor_preferred_subs = [
+            item
+            for item in donor_subs
+            if not is_audio_companion_subtitle(item.track) and matches_any_language(item.track, preferred_sub_languages, treat_enm_as_english=enm)
+        ]
+        donor_preferred_keys = {(item.source_file, item.track.index) for item in donor_preferred_subs}
+        replaced_full_langs = [canonical_language(item.track) for item in donor_preferred_subs]
+        if replaced_full_langs:
+            subtitles = [
+                item
+                for item in subtitles
+                if is_audio_companion_subtitle(item.track)
+                or not any(languages_equivalent(canonical_language(item.track), lang, treat_enm_as_english=enm) for lang in replaced_full_langs)
+            ]
+
         if policy.keep_subs:
             donor_sub_selection = list(donor_subs)
         else:
@@ -354,9 +372,10 @@ def select_tracks(
                     languages_equivalent(lang, existing, treat_enm_as_english=enm) for existing in existing_for_missing
                 )
                 take_for_non_en = policy.keep_non_english and not _is_english(item.track, treat_enm_as_english=enm)
+                take_for_preferred = (item.source_file, item.track.index) in donor_preferred_keys
                 if take_for_fill:
                     fill_companion_keys.add((item.source_file, item.track.index))
-                if take_for_fill or take_for_missing or take_for_non_en:
+                if take_for_fill or take_for_missing or take_for_non_en or take_for_preferred:
                     donor_sub_selection.append(item)
         subtitles = _dedupe([*subtitles, *donor_sub_selection])
 

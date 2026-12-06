@@ -158,3 +158,37 @@ def test_json_mode_routes_muxtools_logs_to_stderr(tmp_path: Path, monkeypatch: p
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {"output": str(target.resolve())}
     assert "diagnostic message" in captured.err
+
+
+def test_cli_mux_passes_prefer_donor_sub_language(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("vof_setup", "{}")
+    target = tmp_path / "Show - 01.mkv"
+    donor = tmp_path / "Donor - 01.mkv"
+    target.touch()
+    donor.touch()
+    seen: list[object] = []
+
+    def fake_mux(path: Path, **kwargs: object) -> Path:
+        seen.append(kwargs["options"])
+        return path
+
+    monkeypatch.setattr(cli, "process_mux", fake_mux)
+    cli.app(
+        [
+            "mux",
+            str(target),
+            "--donor",
+            str(donor),
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--prefer-donor-sub-language",
+            "de",
+            "--prefer-donor-sub-language",
+            "fr",
+        ],
+        result_action="return_value",
+    )
+    options = seen[-1]
+    assert isinstance(options, cli.MuxOptions)
+    assert options.tracks.prefer_donor_sub_languages == ("de", "fr")
