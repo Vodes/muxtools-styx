@@ -13,8 +13,9 @@ from muxtools_styx import metadata as metadata_module
 from muxtools_styx import mux as mux_module
 from muxtools_styx.audio import audio_tier, choose_best_japanese
 from muxtools_styx.inspect import format_inspection
-from muxtools_styx.metadata import edit_metadata_in_place, fixed_metadata, metadata_arguments
+from muxtools_styx.metadata import edit_metadata_in_place, fixed_metadata, planned_metadata_arguments
 from muxtools_styx.mux import process_mux, resolve_output_template, resolve_setup_output
+from muxtools_styx.plan import build_mux_plan
 from muxtools_styx.selection import MuxOptions, SelectedTrack, Selection, TrackOptions, TransformOptions, is_signs_or_forced, select_tracks
 
 
@@ -211,7 +212,19 @@ def test_fixed_metadata_never_defaults_cc_sdh_or_dubtitle_and_sets_hi_flags() ->
     assert fixed[(source, 4)] == ("en", False, False, False)
     assert fixed[(source, 5)] == ("en", True, False, False)
 
-    args = metadata_arguments([cc, dub, full], normalize_names=False, fix_tags=True, title_for=lambda _item: "", fixed=fixed)
+    plan = build_mux_plan(
+        mode="remux",
+        target=source,
+        donor=None,
+        output=source,
+        will_overwrite=False,
+        mkv_title=None,
+        target_info=None,
+        donor_info=None,
+        selection=Selection((), (), (cc, dub, full), source),
+        options=MuxOptions(transforms=TransformOptions(fix_tags=True)),
+    )
+    args = planned_metadata_arguments(plan.tracks, normalize_names=False, fix_tags=True)
     assert ["--hearing-impaired-flag", "2:yes"] == args[args.index("--hearing-impaired-flag") : args.index("--hearing-impaired-flag") + 2]
     assert "4:no" in args
     assert "5:no" in args
@@ -346,16 +359,33 @@ def test_in_place_metadata_uses_relative_type_order_and_removes_track_tags(tmp_p
             return target, True
 
     monkeypatch.setattr(metadata_module, "MKVPropEdit", Editor)
-    tracks = (
-        SelectedTrack(cast(TrackInfo, Track(5, 2, TrackType.SUB, "en", title="CC")), target),
-        SelectedTrack(cast(TrackInfo, Track(4, 1, TrackType.SUB, "en", title="Full Subtitles")), target),
-        SelectedTrack(cast(TrackInfo, Track(3, 1, TrackType.AUDIO, "en")), target),
-        SelectedTrack(cast(TrackInfo, Track(0, 0, TrackType.VIDEO, "und")), target),
-        SelectedTrack(cast(TrackInfo, Track(1, 0, TrackType.AUDIO, "ja")), target),
-        SelectedTrack(cast(TrackInfo, Track(2, 0, TrackType.SUB, "en", title="Signs", is_forced=True)), target),
+    selection = Selection(
+        video=(SelectedTrack(cast(TrackInfo, Track(0, 0, TrackType.VIDEO, "und")), target),),
+        audio=(
+            SelectedTrack(cast(TrackInfo, Track(3, 1, TrackType.AUDIO, "en")), target),
+            SelectedTrack(cast(TrackInfo, Track(1, 0, TrackType.AUDIO, "ja")), target),
+        ),
+        subtitles=(
+            SelectedTrack(cast(TrackInfo, Track(5, 2, TrackType.SUB, "en", title="CC")), target),
+            SelectedTrack(cast(TrackInfo, Track(4, 1, TrackType.SUB, "en", title="Full Subtitles")), target),
+            SelectedTrack(cast(TrackInfo, Track(2, 0, TrackType.SUB, "en", title="Signs", is_forced=True)), target),
+        ),
+        chapter_source=target,
+    )
+    plan = build_mux_plan(
+        mode="in_place",
+        target=target,
+        donor=None,
+        output=target,
+        will_overwrite=False,
+        mkv_title="Show - 01",
+        target_info=None,
+        donor_info=None,
+        selection=selection,
+        options=MuxOptions(transforms=TransformOptions(fix_tags=True)),
     )
 
-    result = edit_metadata_in_place(target, tracks, normalize_names=False, fix_tags=True, title="Show - 01")
+    result = edit_metadata_in_place(target, plan.tracks, normalize_names=False, fix_tags=True, title="Show - 01")
 
     assert result == target
     assert editor_init == [{"tags": {}}, {"track_statistics": True}]
@@ -599,7 +629,20 @@ def test_build_mux_inputs_preserves_chapters_track_order_and_tags(tmp_path: Path
     donor_video = SelectedTrack(cast(TrackInfo, Track(0, 0, TrackType.VIDEO, "und")), donor)
     donor_audio = SelectedTrack(cast(TrackInfo, Track(1, 0, TrackType.AUDIO, "ja")), donor)
     selection = Selection((donor_video,), (donor_audio,), (), target)
-    inputs = mux_module.build_mux_inputs(selection, MuxOptions(transforms=TransformOptions(fix_tags=True)))
+    options = MuxOptions(transforms=TransformOptions(fix_tags=True))
+    plan = build_mux_plan(
+        mode="remux",
+        target=target,
+        donor=donor,
+        output=tmp_path / "out.mkv",
+        will_overwrite=False,
+        mkv_title=None,
+        target_info=None,
+        donor_info=None,
+        selection=selection,
+        options=options,
+    )
+    inputs = mux_module.build_mux_inputs_from_plan(plan, options)
 
     assert len(recorded) == 2
     assert recorded[0]["source"] == donor
@@ -713,6 +756,14 @@ def test_content_changing_mux_cannot_use_input_as_output(tmp_path: Path, monkeyp
     donor.touch()
     with pytest.raises(ValueError, match="cannot overwrite the donor"):
         process_mux(target, donor=donor, options=MuxOptions(tracks=TrackOptions(keep_audio=True)), outfile=donor, overwrite=True)
+
+
+def test_keep_video_uses_donor_as_chapter_source() -> None:
+    target = media("target.mkv", [Track(0, 0, TrackType.VIDEO, "und"), Track(1, 0, TrackType.AUDIO, "ja")])
+    donor = media("donor.mkv", [Track(0, 0, TrackType.VIDEO, "und"), Track(1, 0, TrackType.AUDIO, "ja")])
+    selection = select_tracks(target, donor, MuxOptions(tracks=TrackOptions(keep_video=True)))
+    assert selection.video[0].source_file == donor.source
+    assert selection.chapter_source == donor.source
 
 
 def test_in_place_explicit_mkv_title_is_not_cleaned_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

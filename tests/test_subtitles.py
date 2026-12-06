@@ -5,11 +5,42 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from muxtools import OutOfBoundsMode, TrackInfo
+from muxtools import OutOfBoundsMode, TrackInfo, TrackType
 
 from muxtools_styx import subtitles
-from muxtools_styx.plan import AttachmentPlan, TrackPlan
-from muxtools_styx.selection import SelectedTrack
+from muxtools_styx.plan import AttachmentPlan, TrackPlan, build_mux_plan
+from muxtools_styx.selection import MuxOptions, SelectedTrack, Selection, SyncOptions, TransformOptions
+
+
+def _plan_and_transform(
+    selected: tuple[SelectedTrack, ...],
+    languages: tuple[str, ...],
+    *,
+    target_source: Path,
+    donor_delay: int = 0,
+    fix_tags: bool = False,
+    treat_enm_as_english: bool = True,
+) -> tuple[list[Any], list[Any], set[tuple[Path, int]]]:
+    donors = {item.source_file for item in selected if item.source_file != target_source}
+    donor = next(iter(donors), None)
+    options = MuxOptions(
+        transforms=TransformOptions(restyle_subs=True, restyle_languages=languages, fix_tags=fix_tags),
+        sync=SyncOptions(sub_sync=donor_delay),
+        treat_enm_as_english=treat_enm_as_english,
+    )
+    plan = build_mux_plan(
+        mode="remux",
+        target=target_source,
+        donor=donor,
+        output=target_source.with_name("out.mkv"),
+        will_overwrite=False,
+        mkv_title=None,
+        target_info=None,
+        donor_info=None,
+        selection=Selection((), (), selected, target_source),
+        options=options,
+    )
+    return subtitles.transform_planned_subtitles(plan.tracks, plan.attachments, fix_tags=fix_tags)
 
 
 class _Language:
@@ -45,6 +76,7 @@ def test_restyled_subtitle_does_not_reapply_container_delay(monkeypatch: pytest.
     track = cast(
         TrackInfo,
         SimpleNamespace(
+            type=TrackType.SUB,
             codec_name="ass",
             relative_index=0,
             index=3,
@@ -67,10 +99,9 @@ def test_restyled_subtitle_does_not_reapply_container_delay(monkeypatch: pytest.
     monkeypatch.setattr(subtitles, "_extract_font_attachments", lambda _source: [])
     monkeypatch.setattr(subtitles, "collect_fonts", lambda *_args, **_kwargs: [])
 
-    tracks, _, _ = subtitles.transform_subtitles(
+    tracks, _, _ = _plan_and_transform(
         (SelectedTrack(track, source),),
         ("en",),
-        title_for=lambda _selected: "English",
         target_source=source,
     )
 
@@ -83,6 +114,7 @@ def test_restyled_donor_subtitle_applies_only_manual_sync(monkeypatch: pytest.Mo
     track = cast(
         TrackInfo,
         SimpleNamespace(
+            type=TrackType.SUB,
             codec_name="ass",
             relative_index=0,
             index=3,
@@ -99,10 +131,9 @@ def test_restyled_donor_subtitle_applies_only_manual_sync(monkeypatch: pytest.Mo
     monkeypatch.setattr(subtitles, "_extract_font_attachments", lambda _source: [])
     monkeypatch.setattr(subtitles, "collect_fonts", lambda *_args, **_kwargs: [])
 
-    tracks, _, _ = subtitles.transform_subtitles(
+    tracks, _, _ = _plan_and_transform(
         (SelectedTrack(track, source),),
         ("en",),
-        title_for=lambda _selected: "English",
         target_source=Path("target.mkv"),
         donor_delay=-125,
     )
@@ -124,6 +155,7 @@ def test_transform_subtitles_skips_cc_and_sdh_tracks(monkeypatch: pytest.MonkeyP
     track = cast(
         TrackInfo,
         SimpleNamespace(
+            type=TrackType.SUB,
             codec_name=codec_name,
             relative_index=2,
             index=5,
@@ -140,10 +172,9 @@ def test_transform_subtitles_skips_cc_and_sdh_tracks(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(subtitles, "warn", lambda message, *_args: warnings.append(message))
     monkeypatch.setattr(subtitles.SubFile, "from_mkv", lambda *_args, **_kwargs: pytest.fail("should not extract CC/SDH"))
 
-    tracks, fonts, transformed = subtitles.transform_subtitles(
+    tracks, fonts, transformed = _plan_and_transform(
         (SelectedTrack(track, source),),
         ("en",),
-        title_for=lambda _selected: "English CC",
         target_source=Path("target.mkv"),
     )
 
@@ -160,6 +191,7 @@ def test_transform_subtitles_matches_restyle_languages_unidirectionally(monkeypa
             cast(
                 TrackInfo,
                 SimpleNamespace(
+                    type=TrackType.SUB,
                     codec_name="ass",
                     relative_index=idx,
                     index=idx + 1,
@@ -180,10 +212,9 @@ def test_transform_subtitles_matches_restyle_languages_unidirectionally(monkeypa
     monkeypatch.setattr(subtitles, "_extract_font_attachments", lambda _source: [])
     monkeypatch.setattr(subtitles, "collect_fonts", lambda *_args, **_kwargs: [])
 
-    _, _, transformed = subtitles.transform_subtitles(
+    _, _, transformed = _plan_and_transform(
         candidates,
         ("en", "de-DE", "zh-CN"),
-        title_for=lambda _selected: "Sub",
         target_source=source,
     )
 
@@ -195,6 +226,7 @@ def test_transform_subtitles_preserves_bcp47_subtag_without_fix_tags(monkeypatch
     track = cast(
         TrackInfo,
         SimpleNamespace(
+            type=TrackType.SUB,
             codec_name="ass",
             relative_index=0,
             index=2,
@@ -218,10 +250,9 @@ def test_transform_subtitles_preserves_bcp47_subtag_without_fix_tags(monkeypatch
     monkeypatch.setattr(subtitles, "_extract_font_attachments", lambda _source: [])
     monkeypatch.setattr(subtitles, "collect_fonts", lambda *_args, **_kwargs: [])
 
-    subtitles.transform_subtitles(
+    _plan_and_transform(
         (SelectedTrack(track, source),),
         ("es",),
-        title_for=lambda _selected: "Spanish",
         target_source=source,
     )
     assert captured_languages == ["es-419"]
@@ -233,6 +264,7 @@ def test_transform_subtitles_enm_opt_out_and_disambiguation(tmp_path: Path, monk
     track_enm = cast(
         TrackInfo,
         SimpleNamespace(
+            type=TrackType.SUB,
             codec_name="ass",
             relative_index=0,
             index=2,
@@ -246,6 +278,7 @@ def test_transform_subtitles_enm_opt_out_and_disambiguation(tmp_path: Path, monk
     track_en = cast(
         TrackInfo,
         SimpleNamespace(
+            type=TrackType.SUB,
             codec_name="ass",
             relative_index=0,
             index=2,
@@ -279,10 +312,9 @@ def test_transform_subtitles_enm_opt_out_and_disambiguation(tmp_path: Path, monk
     monkeypatch.setattr(subtitles, "_extract_font_attachments", lambda _source: [])
     monkeypatch.setattr(subtitles, "collect_fonts", lambda subs, **_kwargs: collect_calls.append(len(subs)) or [])
 
-    _, _, transformed_default = subtitles.transform_subtitles(
+    _, _, transformed_default = _plan_and_transform(
         (SelectedTrack(track_enm, target), SelectedTrack(track_en, donor)),
         ("en",),
-        title_for=lambda _selected: "Sub",
         target_source=target,
     )
     assert transformed_default == {(target, 2), (donor, 2)}
@@ -291,10 +323,9 @@ def test_transform_subtitles_enm_opt_out_and_disambiguation(tmp_path: Path, monk
     assert extracted_paths[0].read_text(encoding="utf-8") == str(target)
     assert extracted_paths[1].read_text(encoding="utf-8") == str(donor)
 
-    _, _, transformed_opt_out = subtitles.transform_subtitles(
+    _, _, transformed_opt_out = _plan_and_transform(
         (SelectedTrack(track_enm, target),),
         ("en",),
-        title_for=lambda _selected: "Sub",
         target_source=target,
         treat_enm_as_english=False,
     )
@@ -306,6 +337,7 @@ def test_transform_subtitles_skips_duplicate_container_fonts_when_source_keeps_a
     restyled_track = cast(
         TrackInfo,
         SimpleNamespace(
+            type=TrackType.SUB,
             codec_name="ass",
             relative_index=0,
             index=2,
@@ -319,6 +351,7 @@ def test_transform_subtitles_skips_duplicate_container_fonts_when_source_keeps_a
     passthrough_ass = cast(
         TrackInfo,
         SimpleNamespace(
+            type=TrackType.SUB,
             codec_name="ass",
             relative_index=1,
             index=3,
@@ -347,10 +380,9 @@ def test_transform_subtitles_skips_duplicate_container_fonts_when_source_keeps_a
         lambda *_args, **_kwargs: [SimpleNamespace(file=copied_container_font), SimpleNamespace(file=system_font)],
     )
 
-    _, fonts, _ = subtitles.transform_subtitles(
+    _, fonts, _ = _plan_and_transform(
         (SelectedTrack(restyled_track, source), SelectedTrack(passthrough_ass, source)),
         ("en",),
-        title_for=lambda _selected: "Sub",
         target_source=source,
     )
     assert [font.file for font in fonts] == [system_font]

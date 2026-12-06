@@ -24,6 +24,7 @@ _HI_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _DUBTITLE_TITLE_RE = re.compile(r"(?<![a-z0-9])(?:dubtitles?|dub)(?![a-z0-9])", re.IGNORECASE)
+MKV_SUFFIXES = frozenset({".mkv", ".webm", ".mka", ".mks"})
 
 
 @dataclass(frozen=True)
@@ -441,4 +442,5 @@ def select_tracks(
             if warn_unused:
                 warn(message, select_tracks)
 
-    return Selection(tuple(video), tuple(audio), tuple(subtitles), target.source)
+    chapter_source = video[0].source_file if video else target.source
+    return Selection(tuple(video), tuple(audio), tuple(subtitles), chapter_source)

@@ -13,13 +13,12 @@ from muxtools import ABCTimestamps, ParsedFile, Setup, TrackType, get_executable
 from pydantic import BaseModel, ConfigDict
 
 from .plan import MuxPlan, TrackPlan
-from .selection import MuxOptions
+from .selection import MKV_SUFFIXES, MuxOptions
 from .subtitles import transform_planned_subtitles
 from .sync import SyncPlan, SyncRejectedError, load_video_timestamps, ms_to_nearest_frames
 
 _BITMAP_SUB_CODECS = frozenset({"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"})
 _ASS_SUB_CODECS = frozenset({"ass", "ssa"})
-_MKV_SUFFIXES = frozenset({".mkv", ".webm", ".mka", ".mks"})
 
 
 class MuxPreviewResult(BaseModel):
@@ -161,7 +160,9 @@ def _resolve_track_sync(
     if override is not None:
         return override
     if plan.sync is not None and plan.sync.status == "rejected":
-        if use_measured and plan.sync.measured_ms is not None and track.source == plan.sync.synced_source:
+        if track.source != plan.sync.synced_source:
+            return track.sync_ms
+        if use_measured and plan.sync.measured_ms is not None:
             return round(plan.sync.measured_ms)
         raise SyncRejectedError(plan.sync)
     return track.sync_ms
@@ -189,6 +190,10 @@ def render_mux_preview(
         raise ValueError("height must be between 144 and 2160")
 
     output_path = output.expanduser().resolve()
+    if output_path == plan.target.expanduser().resolve():
+        raise ValueError("preview output cannot overwrite the target file")
+    if plan.donor is not None and output_path == plan.donor.expanduser().resolve():
+        raise ValueError("preview output cannot overwrite the donor file")
     if output_path.exists() and not overwrite:
         raise FileExistsError(f"output already exists: {output_path}")
 
@@ -213,7 +218,7 @@ def render_mux_preview(
 
     preview_video_ts: ABCTimestamps | None = None
     effective_sub_frames: int | None = None
-    if chosen_sub is not None and chosen_sub.codec.casefold() == "ass" and chosen_sub.source_file.suffix.casefold() in _MKV_SUFFIXES:
+    if chosen_sub is not None and chosen_sub.codec.casefold() == "ass" and chosen_sub.source_file.suffix.casefold() in MKV_SUFFIXES:
         if sub_sync_override is not None:
             if sub_sync_override != 0:
                 preview_video_ts = load_video_timestamps(video_info)
@@ -297,8 +302,6 @@ def render_mux_preview(
             str(clip_mkv),
             "--split",
             f"parts:{_format_mkvmerge_time(resolved_start)}-{_format_mkvmerge_time(end_seconds)}",
-            "--no-chapters",
-            "--no-global-tags",
         ]
 
         for source_path in source_order:
@@ -341,7 +344,7 @@ def render_mux_preview(
             for font_path in transformed_fonts:
                 mkv_cmd.extend(("--attach-file", str(font_path)))
 
-        mkv_proc = subprocess.run(mkv_cmd, capture_output=True, text=True, check=False)
+        mkv_proc = subprocess.run(mkv_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         # mkvmerge returns 1 for non-fatal warnings (such as trimmed negative timestamps) and 2 for errors.
         if mkv_proc.returncode not in (0, 1) or not clip_mkv.is_file():
             detail = (mkv_proc.stderr or mkv_proc.stdout).strip()
@@ -402,7 +405,7 @@ def render_mux_preview(
                 str(tmp_mp4),
             )
         )
-        ff_proc = subprocess.run(ff_cmd, cwd=tmp_dir, capture_output=True, text=True, check=False)
+        ff_proc = subprocess.run(ff_cmd, cwd=tmp_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         if ff_proc.returncode != 0 or not tmp_mp4.is_file():
             detail = (ff_proc.stderr or ff_proc.stdout).strip()
             raise RuntimeError(f"ffmpeg failed rendering preview (exit {ff_proc.returncode}): {detail}")

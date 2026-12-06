@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict
 from .metadata import fixed_metadata
 from .naming import _track_channels, normalized_track_title
 from .selection import (
+    MKV_SUFFIXES,
     MuxOptions,
     SelectedTrack,
     Selection,
@@ -24,8 +25,6 @@ from .sync import SyncPlan, format_sync_plan, ms_to_nearest_frames
 TrackKind = Literal["video", "audio", "subtitle"]
 TrackSource = Literal["target", "donor"]
 MuxMode = Literal["in_place", "remux"]
-
-_MKV_SUFFIXES = frozenset({".mkv", ".webm", ".mka", ".mks"})
 
 
 class TrackPlan(BaseModel):
@@ -202,7 +201,7 @@ def build_mux_plan(
                 sync_ms = effective_sync.applied_audio_ms
             elif track.type == TrackType.SUB:
                 sync_ms = effective_sync.applied_sub_ms
-                if sync_ms != 0 and track.codec_name.casefold() == "ass" and item.source_file.suffix.casefold() in _MKV_SUFFIXES:
+                if sync_ms != 0 and track.codec_name.casefold() == "ass" and item.source_file.suffix.casefold() in MKV_SUFFIXES:
                     if effective_sync.applied_frames is not None and effective_sync.applied_frames != 0:
                         sync_frames = effective_sync.applied_frames
                     elif video_timestamps is not None:

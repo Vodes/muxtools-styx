@@ -21,7 +21,7 @@ from muxtools_styx import mux as mux_module
 from muxtools_styx import sync as sync_module
 from muxtools_styx.batch import BatchValidationError, process_batch
 from muxtools_styx.mux import execute_mux_plan, plan_mux
-from muxtools_styx.plan import MuxPlan, format_mux_plan
+from muxtools_styx.plan import MuxPlan, SyncPlan, TrackPlan, format_mux_plan
 from muxtools_styx.preview import MuxPreviewResult, render_mux_preview
 from muxtools_styx.selection import MuxOptions, SyncOptions, TrackOptions, TransformOptions, validate_options
 from muxtools_styx.sync import (
@@ -734,3 +734,124 @@ def test_manual_sub_sync_ass_shift_fallback_and_attachments(tmp_path: Path) -> N
     assert preview_res.burned_subtitles is True
     assert preview_res.sub_sync_frames == 24
     assert preview_res.sub_sync_ms == 1001
+
+
+def test_preview_rejected_sync_allows_reference_sub_and_blocks_source_overwrite(tmp_path: Path) -> None:
+    target = tmp_path / "target.mkv"
+    donor = tmp_path / "donor.mkv"
+    target.touch()
+    donor.touch()
+    plan = MuxPlan(
+        mode="remux",
+        target=target,
+        donor=donor,
+        output=tmp_path / "out.mkv",
+        will_overwrite=False,
+        chapter_source=target,
+        tracks=(
+            TrackPlan(
+                source="target",
+                source_file=target,
+                kind="video",
+                index=0,
+                mkvmerge_id=0,
+                relative_index=0,
+                codec="h264",
+                original_language="und",
+                final_language="und",
+                original_default=True,
+                final_default=True,
+                original_forced=False,
+                final_forced=False,
+                original_hearing_impaired=False,
+                final_hearing_impaired=False,
+            ),
+            TrackPlan(
+                source="donor",
+                source_file=donor,
+                kind="audio",
+                index=1,
+                mkvmerge_id=1,
+                relative_index=0,
+                codec="aac",
+                original_language="de",
+                final_language="de",
+                original_default=False,
+                final_default=False,
+                original_forced=False,
+                final_forced=False,
+                original_hearing_impaired=False,
+                final_hearing_impaired=False,
+            ),
+            TrackPlan(
+                source="target",
+                source_file=target,
+                kind="subtitle",
+                index=2,
+                mkvmerge_id=2,
+                relative_index=0,
+                codec="ass",
+                original_language="en",
+                final_language="en",
+                original_default=True,
+                final_default=True,
+                original_forced=False,
+                final_forced=False,
+                original_hearing_impaired=False,
+                final_hearing_impaired=False,
+            ),
+        ),
+        sync=SyncPlan(
+            mode="auto",
+            status="rejected",
+            synced_source="donor",
+            measured_ms=1001.0,
+            standard_score=22.0,
+            reason="rejected",
+        ),
+    )
+
+    from muxtools_styx.preview import _resolve_track_sync
+
+    donor_audio = plan.tracks[1]
+    target_sub = plan.tracks[2]
+    assert _resolve_track_sync(donor_audio, plan, None, use_measured=True) == 1001
+    assert _resolve_track_sync(target_sub, plan, None, use_measured=True) == 0
+    assert _resolve_track_sync(donor_audio, plan, 500, use_measured=False) == 500
+    assert _resolve_track_sync(target_sub, plan, None, use_measured=False) == 0
+
+    with pytest.raises(ValueError, match="target file"):
+        render_mux_preview(plan, output=target, overwrite=True, use_measured=True)
+    with pytest.raises(ValueError, match="donor file"):
+        render_mux_preview(plan, output=donor, overwrite=True, use_measured=True)
+
+
+def test_resolve_auto_sync_handles_timestamp_loader_exceptions() -> None:
+    ref = _media(Path("target.mkv"), [_Track(0, 0, TrackType.VIDEO, "und", "h264"), _Track(1, 0, TrackType.AUDIO, "jpn", "aac")])
+    synced = _media(Path("donor.mkv"), [_Track(0, 0, TrackType.VIDEO, "und", "h264"), _Track(1, 0, TrackType.AUDIO, "jpn", "aac")])
+
+    def synced_fails(parsed: ParsedFile) -> Any:
+        if parsed is synced:
+            raise RuntimeError("corrupt timestamps")
+        return _cfr_timestamps()
+
+    plan = resolve_auto_sync(
+        ref,
+        synced,
+        synced_source="donor",
+        _measure=lambda *_a: AudioCorrelation(-1001.0, -1001.0, 20.0),
+        _load_timestamps=synced_fails,
+    )
+    assert plan.status == "matched" and plan.applied_frames == -24
+
+    def both_fail(_parsed: ParsedFile) -> Any:
+        raise RuntimeError("unreadable")
+
+    rejected = resolve_auto_sync(
+        ref,
+        synced,
+        synced_source="donor",
+        _measure=lambda *_a: AudioCorrelation(-1001.0, -1001.0, 20.0),
+        _load_timestamps=both_fail,
+    )
+    assert rejected.status == "rejected" and "video timestamps" in (rejected.reason or "")

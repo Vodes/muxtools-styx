@@ -304,3 +304,33 @@ def test_progress_json_streams_resolved_events_without_polluting_stdout(
         "episode_done",
     ]
     assert events[3]["output"] == str(ep1.resolve()) and events[3]["mode"] == "in_place"
+
+
+def test_audit_regressions_preflight_unskipped_unmatched_and_overwrite_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ep1 = tmp_path / "ep01.mkv"
+    ep2 = tmp_path / "ep02.mkv"
+    bad = tmp_path / "bad.mkv"
+    preflight = BatchPreflight(unmatched_targets=(ep1, ep2), skipped=(bad,))
+    assert not preflight.ok
+    assert "ep01.mkv" in preflight.error_message() and "ep02.mkv" in preflight.error_message()
+
+    target = tmp_path / "target.mkv"
+    out = tmp_path / "out.mkv"
+    target.touch()
+    out.write_bytes(b"original")
+    monkeypatch.setattr(ParsedFile, "from_file", lambda path, *_a: _media(Path(path), _default_tracks()))
+    plan = plan_mux(target, options=MuxOptions(transforms=TransformOptions(fix_tags=True)), outfile=out, overwrite=True)
+
+    def failing_mux(*_args: Any, outfile: Path, **_kwargs: Any) -> Path:
+        outfile.write_bytes(b"partial")
+        raise RuntimeError("mkvmerge failed")
+
+    monkeypatch.setattr(mux_module, "mux", failing_mux)
+    monkeypatch.setenv("vof_setup", '{"sentinel":1}')
+    with pytest.raises(RuntimeError, match="mkvmerge failed"):
+        execute_mux_plan(plan, MuxOptions(transforms=TransformOptions(fix_tags=True)))
+
+    tmp_out = out.with_name(f".{out.stem}.muxtools-styx-tmp{out.suffix}")
+    assert not tmp_out.exists()
+    assert out.read_bytes() == b"original"
+    assert os.environ.get("vof_setup") == '{"sentinel":1}'

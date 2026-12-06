@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -53,65 +55,70 @@ def _configure_json_logging() -> None:
     muxtools_logger.propagate = False
 
 
-def _options(
-    *,
-    keep_video: bool,
-    keep_audio: bool,
-    fill_audio: bool,
-    best_audio: bool,
-    keep_subs: bool,
-    keep_subs_missing_languages: bool,
-    keep_non_english: bool,
-    prefer_donor_sub_language: tuple[str, ...],
-    discard_new_subs: bool,
-    remove_unnecessary: bool,
-    audio_language: tuple[str, ...],
-    sub_language: tuple[str, ...],
-    restyle_subs: bool,
-    restyle_language: tuple[str, ...],
-    fix_tags: bool,
-    normalize_track_names: bool,
-    tpp: bool,
-    audio_sync: int,
-    sub_sync: int,
-    auto_sync: bool = False,
-    auto_sync_tolerance: float = DEFAULT_FRAME_TOLERANCE,
-    auto_sync_min_score: float = DEFAULT_MIN_STANDARD_SCORE,
-    auto_sync_offset: tuple[int, ...] = (),
-    treat_enm_as_english: bool = True,
-) -> MuxOptions:
-    return MuxOptions(
-        tracks=TrackOptions(
-            keep_video=keep_video,
-            keep_audio=keep_audio,
-            fill_audio=fill_audio,
-            best_audio=best_audio,
-            keep_subs=keep_subs,
-            keep_subs_missing_languages=keep_subs_missing_languages,
-            keep_non_english=keep_non_english,
-            prefer_donor_sub_languages=prefer_donor_sub_language,
-            discard_new_subs=discard_new_subs,
-            remove_unnecessary=remove_unnecessary,
-            audio_languages=audio_language or ("ja", "en", "de"),
-            sub_languages=sub_language or ("en", "de"),
-        ),
-        transforms=TransformOptions(
-            restyle_subs=restyle_subs,
-            restyle_languages=restyle_language or ("en", "de"),
-            fix_tags=fix_tags,
-            normalize_track_names=normalize_track_names,
-            tpp=tpp,
-        ),
-        sync=SyncOptions(
-            audio_sync=audio_sync,
-            sub_sync=sub_sync,
-            auto_sync=auto_sync,
-            auto_sync_tolerance=auto_sync_tolerance,
-            auto_sync_min_score=auto_sync_min_score,
-            extra_known_offsets=auto_sync_offset,
-        ),
-        treat_enm_as_english=treat_enm_as_english,
-    )
+@dataclass(frozen=True)
+class PolicyCliOptions:
+    keep_video: bool = False
+    keep_audio: bool = False
+    fill_audio: bool = False
+    best_audio: bool = False
+    keep_subs: bool = False
+    keep_subs_missing_languages: bool = False
+    keep_non_english: bool = False
+    prefer_donor_sub_language: PreferDonorSubLangOpt = ()
+    discard_new_subs: bool = False
+    remove_unnecessary: bool = False
+    audio_language: tuple[str, ...] = ()
+    sub_language: tuple[str, ...] = ()
+    restyle_subs: bool = False
+    restyle_language: tuple[str, ...] = ()
+    fix_tags: bool = False
+    normalize_track_names: bool = False
+    tpp: bool = False
+    audio_sync: int = 0
+    sub_sync: int = 0
+    auto_sync: AutoSyncOpt = False
+    auto_sync_tolerance: AutoSyncToleranceOpt = DEFAULT_FRAME_TOLERANCE
+    auto_sync_min_score: AutoSyncMinScoreOpt = DEFAULT_MIN_STANDARD_SCORE
+    auto_sync_offset: AutoSyncOffsetOpt = ()
+    treat_enm_as_english: Annotated[bool, Parameter(help="Treat enm (Honorifics) tracks as English for selection and restyling.")] = True
+
+    def to_mux_options(self) -> MuxOptions:
+        return MuxOptions(
+            tracks=TrackOptions(
+                keep_video=self.keep_video,
+                keep_audio=self.keep_audio,
+                fill_audio=self.fill_audio,
+                best_audio=self.best_audio,
+                keep_subs=self.keep_subs,
+                keep_subs_missing_languages=self.keep_subs_missing_languages,
+                keep_non_english=self.keep_non_english,
+                prefer_donor_sub_languages=self.prefer_donor_sub_language,
+                discard_new_subs=self.discard_new_subs,
+                remove_unnecessary=self.remove_unnecessary,
+                audio_languages=self.audio_language or ("ja", "en", "de"),
+                sub_languages=self.sub_language or ("en", "de"),
+            ),
+            transforms=TransformOptions(
+                restyle_subs=self.restyle_subs,
+                restyle_languages=self.restyle_language or ("en", "de"),
+                fix_tags=self.fix_tags,
+                normalize_track_names=self.normalize_track_names,
+                tpp=self.tpp,
+            ),
+            sync=SyncOptions(
+                audio_sync=self.audio_sync,
+                sub_sync=self.sub_sync,
+                auto_sync=self.auto_sync,
+                auto_sync_tolerance=self.auto_sync_tolerance,
+                auto_sync_min_score=self.auto_sync_min_score,
+                extra_known_offsets=self.auto_sync_offset,
+            ),
+            treat_enm_as_english=self.treat_enm_as_english,
+        )
+
+
+PolicyOpt = Annotated[PolicyCliOptions, Parameter(name="*")]
+_DEFAULT_POLICY = PolicyCliOptions()
 
 
 def _infer_episode_and_show(target: Path, episode: str | None, show_name: str | None, episode_padding: int) -> tuple[str, str]:
@@ -172,34 +179,11 @@ def mux(
     overwrite: bool = False,
     dry_run: bool = False,
     progress_json: bool = False,
-    keep_video: bool = False,
-    keep_audio: bool = False,
-    fill_audio: bool = False,
-    best_audio: bool = False,
-    keep_subs: bool = False,
-    keep_subs_missing_languages: bool = False,
-    keep_non_english: bool = False,
-    prefer_donor_sub_language: PreferDonorSubLangOpt = (),
-    discard_new_subs: bool = False,
-    remove_unnecessary: bool = False,
-    audio_language: tuple[str, ...] = (),
-    sub_language: tuple[str, ...] = (),
-    restyle_subs: bool = False,
-    restyle_language: tuple[str, ...] = (),
-    fix_tags: bool = False,
-    normalize_track_names: bool = False,
-    tpp: bool = False,
-    audio_sync: int = 0,
-    sub_sync: int = 0,
-    auto_sync: AutoSyncOpt = False,
-    auto_sync_tolerance: AutoSyncToleranceOpt = DEFAULT_FRAME_TOLERANCE,
-    auto_sync_min_score: AutoSyncMinScoreOpt = DEFAULT_MIN_STANDARD_SCORE,
-    auto_sync_offset: AutoSyncOffsetOpt = (),
-    treat_enm_as_english: Annotated[bool, Parameter(help="Treat enm (Honorifics) tracks as English for selection and restyling.")] = True,
+    policy: PolicyOpt = _DEFAULT_POLICY,
 ) -> None:
     """Mux one target, optionally retaining selected tracks from a donor."""
     formatted_episode, resolved_show = _infer_episode_and_show(target, episode, show_name, episode_padding)
-    options = _options(**{key: value for key, value in locals().items() if key in _options.__annotations__})
+    options = policy.to_mux_options()
     validate_options(options, donor, target=target, donor_supplemental_info=donor_supplemental_info, warn_unused=not dry_run)
 
     allow_implicit_in_place = out_dir is None and out_name is None
@@ -258,6 +242,8 @@ def mux(
     explicit_title: str | None = None
     created_workdir: Path | None = None
     created_workdir_root = False
+    previous_setup = os.environ.get("vof_setup")
+    setup_created = False
     if in_place:
         if mkv_title is not None or options.transforms.fix_tags:
             title_template = _DEFAULT_MKV_TITLE if mkv_title is None else mkv_title
@@ -279,66 +265,68 @@ def mux(
             mkv_title=_DEFAULT_MKV_TITLE if mkv_title is None else mkv_title,
             clean_work_dirs=clean_work_dirs,
         )
+        setup_created = True
         if not existed_before and setup.work_dir:
             created_workdir = Path(setup.work_dir)
 
-    preview_plan = None
-    preview_target_info = None
-    if progress_json:
-        _emit_progress({"event": "preflight_start", "total": 1})
-        _emit_progress(
-            {
-                "event": "preflight_episode_start",
-                "index": 1,
-                "total": 1,
-                "episode": formatted_episode,
-                "target": str(target),
-                "donor": None if donor is None else str(donor),
-            }
-        )
-        preview_plan, preview_target_info, _, _ = _prepare_mux_plan(
-            target,
-            donor=donor,
-            supplemental_info=supplemental_info,
-            donor_supplemental_info=donor_supplemental_info,
-            options=options,
-            outfile=output,
-            out_dir=None if (in_place or output is not None) else (_DEFAULT_OUT_DIR if out_dir is None else out_dir),
-            out_name=None if (in_place or output is not None) else (_DEFAULT_OUT_NAME if out_name is None else out_name),
-            mkv_title=explicit_title if in_place else (_DEFAULT_MKV_TITLE if mkv_title is None else mkv_title),
-            show_name=resolved_show,
-            episode=formatted_episode,
-            overwrite=overwrite,
-            allow_implicit_in_place=allow_implicit_in_place,
-            _warn_options=False,
-            _emit_tpp_warning=False,
-        )
-        _emit_progress(
-            {
-                "event": "preflight_episode_done",
-                "index": 1,
-                "total": 1,
-                "episode": formatted_episode,
-                "target": str(preview_plan.target),
-                "donor": None if preview_plan.donor is None else str(preview_plan.donor),
-                "output": str(preview_plan.output),
-                "mode": preview_plan.mode,
-                "sync_status": None if preview_plan.sync is None else preview_plan.sync.status,
-            }
-        )
-        _emit_progress(
-            {
-                "event": "episode_start",
-                "index": 1,
-                "total": 1,
-                "episode": formatted_episode,
-                "target": str(preview_plan.target),
-                "donor": None if preview_plan.donor is None else str(preview_plan.donor),
-                "output": str(preview_plan.output),
-                "mode": preview_plan.mode,
-            }
-        )
     try:
+        preview_plan = None
+        preview_target_info = None
+        if progress_json:
+            _emit_progress({"event": "preflight_start", "total": 1})
+            _emit_progress(
+                {
+                    "event": "preflight_episode_start",
+                    "index": 1,
+                    "total": 1,
+                    "episode": formatted_episode,
+                    "target": str(target),
+                    "donor": None if donor is None else str(donor),
+                }
+            )
+            preview_plan, preview_target_info, _, _ = _prepare_mux_plan(
+                target,
+                donor=donor,
+                supplemental_info=supplemental_info,
+                donor_supplemental_info=donor_supplemental_info,
+                options=options,
+                outfile=output,
+                out_dir=None if (in_place or output is not None) else (_DEFAULT_OUT_DIR if out_dir is None else out_dir),
+                out_name=None if (in_place or output is not None) else (_DEFAULT_OUT_NAME if out_name is None else out_name),
+                mkv_title=None if in_place else (_DEFAULT_MKV_TITLE if mkv_title is None else mkv_title),
+                explicit_mkv_title=explicit_title if in_place else None,
+                show_name=resolved_show,
+                episode=formatted_episode,
+                overwrite=overwrite,
+                allow_implicit_in_place=allow_implicit_in_place,
+                _warn_options=False,
+                _emit_tpp_warning=False,
+            )
+            _emit_progress(
+                {
+                    "event": "preflight_episode_done",
+                    "index": 1,
+                    "total": 1,
+                    "episode": formatted_episode,
+                    "target": str(preview_plan.target),
+                    "donor": None if preview_plan.donor is None else str(preview_plan.donor),
+                    "output": str(preview_plan.output),
+                    "mode": preview_plan.mode,
+                    "sync_status": None if preview_plan.sync is None else preview_plan.sync.status,
+                }
+            )
+            _emit_progress(
+                {
+                    "event": "episode_start",
+                    "index": 1,
+                    "total": 1,
+                    "episode": formatted_episode,
+                    "target": str(preview_plan.target),
+                    "donor": None if preview_plan.donor is None else str(preview_plan.donor),
+                    "output": str(preview_plan.output),
+                    "mode": preview_plan.mode,
+                }
+            )
         result = process_mux(
             target,
             donor=donor,
@@ -361,6 +349,12 @@ def mux(
             if created_workdir_root and created_workdir.parent.is_dir() and not any(created_workdir.parent.iterdir()):
                 created_workdir.parent.rmdir()
         raise
+    finally:
+        if setup_created:
+            if previous_setup is None:
+                os.environ.pop("vof_setup", None)
+            else:
+                os.environ["vof_setup"] = previous_setup
     if progress_json:
         _emit_progress({"event": "episode_done", "index": 1, "total": 1, "episode": formatted_episode, "output": str(result.resolve())})
     _emit({"output": str(result.resolve())}, f"Output: {result.resolve()}")
@@ -411,30 +405,7 @@ def batch(
     mkv_title: Annotated[str | None, Parameter(help="MKV container title template (defaults to '$show$ - $ep$').")] = None,
     clean_work_dirs: bool = True,
     overwrite: bool = False,
-    keep_video: bool = False,
-    keep_audio: bool = False,
-    fill_audio: bool = False,
-    best_audio: bool = False,
-    keep_subs: bool = False,
-    keep_subs_missing_languages: bool = False,
-    keep_non_english: bool = False,
-    prefer_donor_sub_language: PreferDonorSubLangOpt = (),
-    discard_new_subs: bool = False,
-    remove_unnecessary: bool = False,
-    audio_language: tuple[str, ...] = (),
-    sub_language: tuple[str, ...] = (),
-    restyle_subs: bool = False,
-    restyle_language: tuple[str, ...] = (),
-    fix_tags: bool = False,
-    normalize_track_names: bool = False,
-    tpp: bool = False,
-    audio_sync: int = 0,
-    sub_sync: int = 0,
-    auto_sync: AutoSyncOpt = False,
-    auto_sync_tolerance: AutoSyncToleranceOpt = DEFAULT_FRAME_TOLERANCE,
-    auto_sync_min_score: AutoSyncMinScoreOpt = DEFAULT_MIN_STANDARD_SCORE,
-    auto_sync_offset: AutoSyncOffsetOpt = (),
-    treat_enm_as_english: Annotated[bool, Parameter(help="Treat enm (Honorifics) tracks as English for selection and restyling.")] = True,
+    policy: PolicyOpt = _DEFAULT_POLICY,
 ) -> None:
     """Preflight and sequentially process an episode directory."""
     if in_place and (out_dir is not None or out_name is not None):
@@ -442,7 +413,7 @@ def batch(
     resolved_out_dir = _DEFAULT_OUT_DIR if out_dir is None else out_dir
     resolved_out_name = _DEFAULT_OUT_NAME if out_name is None else out_name
     resolved_mkv_title = _DEFAULT_MKV_TITLE if mkv_title is None else mkv_title
-    options = _options(**{key: value for key, value in locals().items() if key in _options.__annotations__})
+    options = policy.to_mux_options()
     resolver = (
         None
         if in_place
@@ -519,35 +490,12 @@ def preview(
     sub_sync_override: Annotated[int | None, Parameter(help="Override subtitle sync in milliseconds for this preview clip.")] = None,
     use_measured: Annotated[bool, Parameter(help="When --auto-sync rejects an offset, preview the raw measured offset instead of failing.")] = False,
     height: Annotated[int, Parameter(help="Output video height in pixels (144-2160).")] = 720,
-    keep_video: bool = False,
-    keep_audio: bool = False,
-    fill_audio: bool = False,
-    best_audio: bool = False,
-    keep_subs: bool = False,
-    keep_subs_missing_languages: bool = False,
-    keep_non_english: bool = False,
-    prefer_donor_sub_language: PreferDonorSubLangOpt = (),
-    discard_new_subs: bool = False,
-    remove_unnecessary: bool = False,
-    audio_language: tuple[str, ...] = (),
-    sub_language: tuple[str, ...] = (),
-    restyle_subs: bool = False,
-    restyle_language: tuple[str, ...] = (),
-    fix_tags: bool = False,
-    normalize_track_names: bool = False,
-    tpp: bool = False,
-    audio_sync: int = 0,
-    sub_sync: int = 0,
-    auto_sync: AutoSyncOpt = False,
-    auto_sync_tolerance: AutoSyncToleranceOpt = DEFAULT_FRAME_TOLERANCE,
-    auto_sync_min_score: AutoSyncMinScoreOpt = DEFAULT_MIN_STANDARD_SCORE,
-    auto_sync_offset: AutoSyncOffsetOpt = (),
-    treat_enm_as_english: Annotated[bool, Parameter(help="Treat enm (Honorifics) tracks as English for selection and restyling.")] = True,
+    policy: PolicyOpt = _DEFAULT_POLICY,
 ) -> None:
     """Render a short browser-playable MP4 clip previewing a planned mux (tracks, restyling, and sync)."""
-    if use_measured and not auto_sync:
+    if use_measured and not policy.auto_sync:
         raise ValueError("use_measured requires auto_sync")
-    options = _options(**{key: value for key, value in locals().items() if key in _options.__annotations__})
+    options = policy.to_mux_options()
     validate_options(options, donor, target=target, donor_supplemental_info=donor_supplemental_info, warn_unused=False)
     plan = plan_mux(
         target,

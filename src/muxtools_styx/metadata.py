@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -16,7 +16,6 @@ from .selection import (
     is_dubtitle,
     is_signs_or_forced,
     languages_equivalent,
-    mkvmerge_track_id,
 )
 
 
@@ -60,31 +59,6 @@ def fixed_metadata(tracks: tuple[SelectedTrack, ...], *, treat_enm_as_english: b
     return result
 
 
-def metadata_arguments(
-    tracks: list[SelectedTrack],
-    *,
-    normalize_names: bool,
-    fix_tags: bool,
-    title_for: Callable[[SelectedTrack], str],
-    fixed: FixedMetadata,
-) -> list[str]:
-    args: list[str] = ["--no-track-tags"] if fix_tags else []
-    for selected in tracks:
-        track = selected.track
-        index = mkvmerge_track_id(track)
-        if normalize_names:
-            args.extend(("--track-name", f"{index}:{title_for(selected)}"))
-        if not fix_tags:
-            continue
-        language, default, forced, hearing_impaired = fixed[(selected.source_file, track.index)]
-        args.extend(("--language", f"{index}:{language}"))
-        args.extend(("--default-track-flag", f"{index}:{'yes' if default else 'no'}"))
-        args.extend(("--forced-display-flag", f"{index}:{'yes' if forced else 'no'}"))
-        if track.type == TrackType.SUB:
-            args.extend(("--hearing-impaired-flag", f"{index}:{'yes' if hearing_impaired else 'no'}"))
-    return args
-
-
 def planned_metadata_arguments(
     tracks: Sequence[TrackPlan],
     *,
@@ -110,17 +84,13 @@ def planned_metadata_arguments(
 
 def edit_metadata_in_place(
     target: Path,
-    tracks: Sequence[SelectedTrack] | Sequence[TrackPlan],
+    tracks: Sequence[TrackPlan],
     *,
     normalize_names: bool,
     fix_tags: bool,
     title: str | None = None,
     muxing_application: str | None = None,
-    treat_enm_as_english: bool = True,
 ) -> Path:
-    from .naming import normalized_track_title
-    from .plan import TrackPlan
-
     editor = MKVPropEdit(target, tags={}) if fix_tags else MKVPropEdit(target)
     if get_setup_attr("skip_mux_branding", False):
         muxing_application = None
@@ -133,50 +103,19 @@ def edit_metadata_in_place(
     if effective_title is not None or muxing_application:
         editor.info(title=effective_title, muxing_application=muxing_application)
 
-    entries: list[tuple[str, int, str | None, str | None, bool | None, bool | None, bool | None]] = []
-    if tracks and isinstance(tracks[0], TrackPlan):
-        for planned in tracks:
-            if not isinstance(planned, TrackPlan):
-                continue
-            entries.append(
-                (
-                    planned.kind,
-                    planned.relative_index,
-                    planned.final_title if normalize_names else None,
-                    planned.final_language if fix_tags else None,
-                    planned.final_default if fix_tags else None,
-                    planned.final_forced if fix_tags else None,
-                    planned.final_hearing_impaired if fix_tags else None,
-                )
-            )
-    else:
-        type_to_kind = {TrackType.VIDEO: "video", TrackType.AUDIO: "audio", TrackType.SUB: "subtitle"}
-        selected_tracks = tuple(
-            sorted(
-                (item for item in tracks if isinstance(item, SelectedTrack)),
-                key=lambda item: ({"video": 0, "audio": 1, "subtitle": 2}.get(type_to_kind.get(item.track.type, ""), 3), item.track.relative_index),
-            )
-        )
-        fixed = fixed_metadata(selected_tracks, treat_enm_as_english=treat_enm_as_english) if fix_tags else {}
-        for selected in selected_tracks:
-            track = selected.track
-            kind = type_to_kind.get(track.type, "")
-            name = normalized_track_title(selected, treat_enm_as_english=treat_enm_as_english) if (normalize_names and kind != "video") else None
-            if fix_tags and (selected.source_file, track.index) in fixed:
-                language, default, forced, hearing_impaired = fixed[(selected.source_file, track.index)]
-            else:
-                language, default, forced, hearing_impaired = None, None, None, None
-            entries.append((kind, track.relative_index, name, language, default, forced, hearing_impaired))
-
     kind_order = {"video": 0, "audio": 1, "subtitle": 2}
     tags: dict[str, str] | None = {} if fix_tags else None
-    for kind, _rel_idx, name, language, default, forced, hearing_impaired in sorted(entries, key=lambda item: (kind_order.get(item[0], 3), item[1])):
-        if kind == "video":
+    for planned in sorted(tracks, key=lambda item: (kind_order.get(item.kind, 3), item.relative_index)):
+        name = planned.final_title if normalize_names else None
+        language = planned.final_language if fix_tags else None
+        default = planned.final_default if fix_tags else None
+        forced = planned.final_forced if fix_tags else None
+        if planned.kind == "video":
             if fix_tags:
                 editor.video_track(tags={})
-        elif kind == "audio":
+        elif planned.kind == "audio":
             editor.audio_track(name=name, language=language, default=default, forced=forced, tags=tags)
-        elif kind == "subtitle":
+        elif planned.kind == "subtitle":
             if fix_tags:
                 editor.sub_track(
                     name=name,
@@ -184,7 +123,7 @@ def edit_metadata_in_place(
                     default=default,
                     forced=forced,
                     tags=tags,
-                    flag_hearing_impaired=hearing_impaired,
+                    flag_hearing_impaired=planned.final_hearing_impaired,
                 )
             else:
                 editor.sub_track(name=name, language=language, default=default, forced=forced, tags=tags)

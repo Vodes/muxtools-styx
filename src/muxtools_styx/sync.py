@@ -576,9 +576,15 @@ def resolve_auto_sync(
     # negative offset means extra lead-in frames live at the start of the synced source's video.
     timestamps: ABCTimestamps | None = None
     if correlation.measured_ms < 0.0:
-        timestamps = ts_loader(synced_info)
+        try:
+            timestamps = ts_loader(synced_info)
+        except Exception:  # noqa: BLE001 - fall back to reference video timestamps if synced probe fails.
+            timestamps = None
     if timestamps is None:
-        timestamps = ts_loader(reference_info)
+        try:
+            timestamps = ts_loader(reference_info)
+        except Exception:  # noqa: BLE001 - report timestamp probe failure cleanly as rejected SyncPlan.
+            timestamps = None
     if timestamps is None:
         return SyncPlan(
             mode="auto",

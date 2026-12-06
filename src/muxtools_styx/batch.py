@@ -7,6 +7,7 @@ and for callers that want to review all collisions before starting a batch.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -68,13 +69,14 @@ class BatchPreflight(BaseModel):
     @property
     def ok(self) -> bool:
         unskipped_parse_failures = set(self.parse_failures) - set(self.skipped)
+        unskipped_unmatched = set(self.unmatched_targets) - set(self.skipped)
         return not (
             self.ambiguous_targets
             or self.ambiguous_donors
             or self.output_collisions
             or self.sync_failures
             or unskipped_parse_failures
-            or (self.unmatched_targets and not self.skipped)
+            or unskipped_unmatched
         )
 
     def error_message(self) -> str:
@@ -86,8 +88,9 @@ class BatchPreflight(BaseModel):
         unskipped_parse_failures = [path for path in self.parse_failures if path not in self.skipped]
         if unskipped_parse_failures:
             problems.append(f"unparseable media files: {', '.join(path.name for path in unskipped_parse_failures)}")
-        if self.unmatched_targets and not self.skipped:
-            problems.append(f"unmatched targets: {', '.join(path.name for path in self.unmatched_targets)}")
+        unskipped_unmatched = [path for path in self.unmatched_targets if path not in self.skipped]
+        if unskipped_unmatched:
+            problems.append(f"unmatched targets: {', '.join(path.name for path in unskipped_unmatched)}")
         if self.output_collisions:
             problems.append(f"output collisions: {', '.join(str(path) for path in self.output_collisions)}")
         if self.sync_failures:
@@ -418,72 +421,79 @@ def process_batch(
     if on_progress is not None:
         on_progress({"event": "batch_start", "total": total})
     results: list[Path] = []
-    for idx, (match, plan) in enumerate(zip(preflight.matches, preflight.plans, strict=True), start=1):
-        match_in_place = plan.mode == "in_place"
-        if not match_in_place:
-            if setup_factory is not None:
-                setup_factory(match, plan.output)
-            else:
-                from muxtools import Setup
+    previous_setup = os.environ.get("vof_setup")
+    try:
+        for idx, (match, plan) in enumerate(zip(preflight.matches, preflight.plans, strict=True), start=1):
+            match_in_place = plan.mode == "in_place"
+            if not match_in_place:
+                if setup_factory is not None:
+                    setup_factory(match, plan.output)
+                else:
+                    from muxtools import Setup
 
-                ep_str = plan.episode or format_episode(match.episode.number, episode_padding)
-                workdir_name = match.episode.label() if multi_season else ep_str
-                Setup(
-                    episode=ep_str,
-                    show_name=plan.show_name or match.target.stem,
-                    out_dir=str(plan.output.parent),
-                    out_name=plan.output.name,
-                    mkv_title_naming=mkv_title if mkv_title is not None else "$show$ - $ep$",
-                    clean_work_dirs=True,
-                    work_dir=str(Path.cwd() / "_workdir" / workdir_name),
-                )
-        if on_progress is not None:
-            on_progress(
-                {
-                    "event": "episode_start",
-                    "index": idx,
-                    "total": total,
-                    "episode": match.episode.label(),
-                    "target": str(plan.target),
-                    "donor": None if plan.donor is None else str(plan.donor),
-                    "output": str(plan.output),
-                    "mode": plan.mode,
-                }
-            )
-        cached = parsed_cache.get(match.target)
-        try:
-            result = process_mux(
-                plan.target,
-                options=mux_options,
-                outfile=plan.output,
-                overwrite=overwrite,
-                _target_info=cached[0] if cached else None,
-                _plan=plan,
-            )
-        except Exception as error:
+                    ep_str = plan.episode or format_episode(match.episode.number, episode_padding)
+                    workdir_name = match.episode.label() if multi_season else ep_str
+                    Setup(
+                        episode=ep_str,
+                        show_name=plan.show_name or match.target.stem,
+                        out_dir=str(plan.output.parent),
+                        out_name=plan.output.name,
+                        mkv_title_naming=mkv_title if mkv_title is not None else "$show$ - $ep$",
+                        clean_work_dirs=True,
+                        work_dir=str(Path.cwd() / "_workdir" / workdir_name),
+                    )
             if on_progress is not None:
                 on_progress(
                     {
-                        "event": "episode_error",
+                        "event": "episode_start",
                         "index": idx,
                         "total": total,
                         "episode": match.episode.label(),
-                        "error": str(error),
+                        "target": str(plan.target),
+                        "donor": None if plan.donor is None else str(plan.donor),
+                        "output": str(plan.output),
+                        "mode": plan.mode,
                     }
                 )
-            raise
-        resolved_result = Path(result)
-        results.append(resolved_result)
-        if on_progress is not None:
-            on_progress(
-                {
-                    "event": "episode_done",
-                    "index": idx,
-                    "total": total,
-                    "episode": match.episode.label(),
-                    "output": str(resolved_result.resolve()),
-                }
-            )
+            cached = parsed_cache.get(match.target)
+            try:
+                result = process_mux(
+                    plan.target,
+                    options=mux_options,
+                    outfile=plan.output,
+                    overwrite=overwrite,
+                    _target_info=cached[0] if cached else None,
+                    _plan=plan,
+                )
+            except Exception as error:
+                if on_progress is not None:
+                    on_progress(
+                        {
+                            "event": "episode_error",
+                            "index": idx,
+                            "total": total,
+                            "episode": match.episode.label(),
+                            "error": str(error),
+                        }
+                    )
+                raise
+            resolved_result = Path(result)
+            results.append(resolved_result)
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "event": "episode_done",
+                        "index": idx,
+                        "total": total,
+                        "episode": match.episode.label(),
+                        "output": str(resolved_result.resolve()),
+                    }
+                )
+    finally:
+        if previous_setup is None:
+            os.environ.pop("vof_setup", None)
+        else:
+            os.environ["vof_setup"] = previous_setup
     if on_progress is not None:
         on_progress({"event": "batch_done", "total": total, "outputs": [str(path.resolve()) for path in results]})
     return BatchResult(outputs=tuple(results), skipped=preflight.skipped, preflight=preflight)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -16,6 +17,7 @@ from muxtools.muxing.muxer import clean_name
 from .metadata import edit_metadata_in_place, planned_metadata_arguments
 from .plan import MuxMode, MuxPlan, TrackKind, TrackPlan, build_mux_plan
 from .selection import (
+    MKV_SUFFIXES,
     MuxOptions,
     Selection,
     select_tracks,
@@ -24,7 +26,6 @@ from .subtitles import transform_planned_subtitles
 from .sync import SyncRejectedError, load_video_timestamps, resolve_sync_plan
 
 _UNRESOLVED_TOKEN_RE = re.compile(r"\$[A-Za-z0-9_]+\$")
-_MKV_SUFFIXES = frozenset({".mkv", ".webm", ".mka", ".mks"})
 
 
 def _try_load_video_timestamps(parsed: ParsedFile) -> ABCTimestamps | None:
@@ -124,24 +125,6 @@ def build_mux_inputs_from_plan(plan: MuxPlan, options: MuxOptions) -> list[Any]:
         inputs[0].args = ["--track-order", ",".join(track_order), *inputs[0].args]
 
     return [*inputs, *transformed_tracks, *fonts]
-
-
-def build_mux_inputs(selection: Selection, options: MuxOptions) -> list[Any]:
-    donors = {item.source_file for item in (*selection.video, *selection.audio, *selection.subtitles) if item.source_file != selection.chapter_source}
-    donor = next(iter(donors), None)
-    plan = build_mux_plan(
-        mode="remux",
-        target=selection.chapter_source,
-        donor=donor,
-        output=selection.chapter_source,
-        will_overwrite=False,
-        mkv_title=None,
-        target_info=None,
-        donor_info=None,
-        selection=selection,
-        options=options,
-    )
-    return build_mux_inputs_from_plan(plan, options)
 
 
 def composed_media(target: ParsedFile, selection: Selection) -> ParsedFile:
@@ -392,7 +375,7 @@ def _prepare_mux_plan(
         and sync_plan.applied_sub_ms != 0
         and synced_file is not None
         and any(
-            item.source_file == synced_file and item.track.codec_name.casefold() == "ass" and item.source_file.suffix.casefold() in _MKV_SUFFIXES
+            item.source_file == synced_file and item.track.codec_name.casefold() == "ass" and item.source_file.suffix.casefold() in MKV_SUFFIXES
             for item in selection.subtitles
         )
     )
@@ -474,9 +457,30 @@ def plan_mux(
 
 @contextmanager
 def _ensure_setup_workdir(plan: MuxPlan):
-    if "vof_setup" in os.environ:
-        yield
+    previous = os.environ.get("vof_setup")
+    existing_live = False
+    existing_data: dict[str, Any] | None = None
+    if previous is not None:
+        try:
+            parsed = json.loads(previous)
+            if isinstance(parsed, dict):
+                work_dir = parsed.get("work_dir")
+                if isinstance(work_dir, str) and Path(work_dir).is_dir():
+                    existing_live = True
+                    existing_data = parsed
+        except ValueError:
+            existing_live = False
+
+    if existing_live and existing_data is not None and previous is not None:
+        if plan.mkv_title is not None and existing_data.get("mkv_title_naming") != plan.mkv_title:
+            updated = {**existing_data, "mkv_title_naming": plan.mkv_title}
+            os.environ["vof_setup"] = json.dumps(updated)
+        try:
+            yield
+        finally:
+            os.environ["vof_setup"] = previous
         return
+
     with tempfile.TemporaryDirectory(prefix="muxtools-styx-work-") as tmp_str:
         try:
             Setup(
@@ -489,7 +493,10 @@ def _ensure_setup_workdir(plan: MuxPlan):
             )
             yield
         finally:
-            os.environ.pop("vof_setup", None)
+            if previous is None:
+                os.environ.pop("vof_setup", None)
+            else:
+                os.environ["vof_setup"] = previous
 
 
 def execute_mux_plan(
@@ -511,7 +518,6 @@ def execute_mux_plan(
             fix_tags=options.transforms.fix_tags,
             title=plan.mkv_title,
             muxing_application=muxing_application,
-            treat_enm_as_english=options.treat_enm_as_english,
         )
 
     resolved_outfile = plan.output
@@ -527,12 +533,17 @@ def execute_mux_plan(
             raise FileExistsError(f"temporary output already exists: {mux_outfile}")
         replace_output = True
 
-    with _ensure_setup_workdir(plan):
-        inputs = build_mux_inputs_from_plan(plan, options)
-        result = Path(mux(*inputs, outfile=mux_outfile))
-    if replace_output:
-        return result.replace(resolved_outfile)
-    return result
+    try:
+        with _ensure_setup_workdir(plan):
+            inputs = build_mux_inputs_from_plan(plan, options)
+            result = Path(mux(*inputs, outfile=mux_outfile))
+        if replace_output:
+            return result.replace(resolved_outfile)
+        return result
+    except BaseException:
+        if replace_output:
+            mux_outfile.unlink(missing_ok=True)
+        raise
 
 
 def _muxing_application(target_info: ParsedFile | None) -> str | None:
