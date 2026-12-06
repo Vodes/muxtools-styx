@@ -557,7 +557,51 @@ def test_remove_unnecessary_requires_audio_for_all_companions_and_handles_enm() 
 
     fixed = fixed_metadata(result.subtitles)
     assert fixed[(target.source, 2)] == ("en", True, False, False)
-    assert fixed[(target.source, 3)] == ("enm", False, False, False)
+    assert fixed[(target.source, 3)] == ("enm", True, False, False)
+
+
+def test_fixed_metadata_keeps_enm_default_independent_of_en_and_deduplicates_within_enm() -> None:
+    target = media(
+        "target.mkv",
+        [
+            Track(0, 0, TrackType.VIDEO, "und"),
+            Track(1, 0, TrackType.AUDIO, "ja"),
+            Track(2, 0, TrackType.SUB, "en", title="Full Subtitles [neoDESU]"),
+            Track(3, 1, TrackType.SUB, "en-US", title="Full Subtitles (Official)"),
+            Track(4, 2, TrackType.SUB, "enm", title="Full Subtitles (Honorifics) [neoDESU]"),
+            Track(5, 3, TrackType.SUB, "enm", title="Alt Honorifics"),
+            Track(6, 4, TrackType.SUB, "enm", title="Signs/Songs", is_forced=True),
+            Track(7, 5, TrackType.SUB, "enm", title="Dubtitles"),
+        ],
+    )
+    selected = tuple(SelectedTrack(track, target.source) for track in target.find_tracks(type=TrackType.SUB))
+    fixed = fixed_metadata(selected)
+    assert fixed[(target.source, 2)] == ("en", True, False, False)
+    assert fixed[(target.source, 3)] == ("en-us", False, False, False)
+    assert fixed[(target.source, 4)] == ("enm", True, False, False)
+    assert fixed[(target.source, 5)] == ("enm", False, False, False)
+    assert fixed[(target.source, 6)] == ("enm", False, True, False)
+    assert fixed[(target.source, 7)] == ("enm", False, False, False)
+
+    selection = select_tracks(target, None, MuxOptions(treat_enm_as_english=True))
+    plan = build_mux_plan(
+        mode="in_place",
+        target=target.source,
+        donor=None,
+        output=target.source,
+        will_overwrite=True,
+        mkv_title=None,
+        target_info=target,
+        donor_info=None,
+        selection=selection,
+        options=MuxOptions(transforms=TransformOptions(fix_tags=True, normalize_track_names=True), treat_enm_as_english=True),
+    )
+    planned_by_index = {track.index: track for track in plan.tracks}
+    assert planned_by_index[2].final_default is True
+    assert planned_by_index[4].final_language == "enm"
+    assert planned_by_index[4].final_default is True
+    assert planned_by_index[4].final_title == "English (Honorifics) [neoDESU]"
+    assert planned_by_index[5].final_default is False
 
 
 def test_is_signs_or_forced_avoids_substring_false_positives() -> None:

@@ -29,7 +29,7 @@ class FixedTrackMetadata(NamedTuple):
 FixedMetadata = dict[tuple[Path, int], FixedTrackMetadata]
 
 
-def fixed_metadata(tracks: tuple[SelectedTrack, ...], *, treat_enm_as_english: bool = True) -> FixedMetadata:
+def fixed_metadata(tracks: tuple[SelectedTrack, ...]) -> FixedMetadata:
     result: FixedMetadata = {}
     default_audio_seen: list[str] = []
     default_sub_seen: list[str] = []
@@ -37,7 +37,8 @@ def fixed_metadata(tracks: tuple[SelectedTrack, ...], *, treat_enm_as_english: b
         track = selected.track
         language = canonical_language(track)
         if track.type == TrackType.AUDIO:
-            default = not any(languages_equivalent(language, seen, treat_enm_as_english=treat_enm_as_english) for seen in default_audio_seen)
+            # Default flags are per emitted MKV language tag, so enm stays distinct from en.
+            default = not any(languages_equivalent(language, seen, treat_enm_as_english=False) for seen in default_audio_seen)
             if default:
                 default_audio_seen.append(language)
             forced = False
@@ -49,7 +50,7 @@ def fixed_metadata(tracks: tuple[SelectedTrack, ...], *, treat_enm_as_english: b
                 not forced
                 and not hearing_impaired
                 and not is_dubtitle(track)
-                and not any(languages_equivalent(language, seen, treat_enm_as_english=treat_enm_as_english) for seen in default_sub_seen)
+                and not any(languages_equivalent(language, seen, treat_enm_as_english=False) for seen in default_sub_seen)
             )
             if default:
                 default_sub_seen.append(language)

@@ -95,6 +95,19 @@ def _subtitle_suffixes(title: str, display_lang: str) -> tuple[list[str], bool]:
     return kept, has_provenance
 
 
+def _audio_source_from_title(title: str) -> str | None:
+    if not title:
+        return None
+    for match in re.finditer(r"\[([^\]]*)\]|\(([^)]*)\)", title):
+        inner = (match.group(1) if match.group(1) is not None else match.group(2)).strip()
+        if inner and (canonical := _CANONICAL_SOURCES.get(inner.casefold())):
+            return canonical
+    for token in re.split(r"[\s._,/\\\[\](){}:;|]+", title):
+        if token and (canonical := _CANONICAL_SOURCES.get(token.casefold())):
+            return canonical
+    return None
+
+
 def normalize_audio_title(selected: SelectedTrack, *, treat_enm_as_english: bool = True) -> str:
     """Render ``language channels (source)`` for one selected audio track."""
 
@@ -102,7 +115,8 @@ def normalize_audio_title(selected: SelectedTrack, *, treat_enm_as_english: bool
     channels = _track_channels(selected.track)
     if channels:
         title = f"{title} {channels}"
-    source = source_label(selected.source_file, selected.supplemental_info)
+    original = str(getattr(selected.track, "title", None) or "")
+    source = _audio_source_from_title(original) or source_label(selected.source_file, selected.supplemental_info)
     return f"{title} ({source})" if source else title
 
 

@@ -151,11 +151,7 @@ def build_mux_plan(
     warnings: tuple[str, ...] = (),
 ) -> MuxPlan:
     all_selected = (*selection.video, *selection.audio, *selection.subtitles)
-    fixed = (
-        fixed_metadata((*selection.audio, *selection.subtitles), treat_enm_as_english=options.treat_enm_as_english)
-        if options.transforms.fix_tags
-        else {}
-    )
+    fixed = fixed_metadata((*selection.audio, *selection.subtitles)) if options.transforms.fix_tags else {}
     wanted_restyle = canonical_languages(options.transforms.restyle_languages) if options.transforms.restyle_subs else ()
     collected_warnings = list(warnings)
     effective_sync = sync_plan

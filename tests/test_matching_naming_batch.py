@@ -137,6 +137,44 @@ def test_audio_source_alias_and_channels() -> None:
     assert normalize_audio_title(selected) == "Japanese 2.0 (Crunchyroll)"
 
 
+@pytest.mark.parametrize(
+    ("language", "title", "channels", "filename", "expected"),
+    [
+        ("de", "German 5.1 (Netflix)", 6, "[Styx] Delicious in Dungeon - S01E01 (DSNP WEB-DL 1080p) [Triple-Audio].mkv", "German 5.1 (Netflix)"),
+        ("de", "German 5.1 (NF)", 6, "[Styx] Show - S01E01 (DSNP WEB-DL 1080p).mkv", "German 5.1 (Netflix)"),
+        ("ja", "Japanese 2.0 [CR]", 2, "[Styx] Show - S01E01 (AMZN WEB-DL 1080p).mkv", "Japanese 2.0 (Crunchyroll)"),
+        ("de", "German 5.1 (AMZ-ANV)", 6, "[Styx] Show - S01E01 (DSNP WEB-DL 1080p).mkv", "German 5.1 (Aniverse)"),
+        ("de", "German 5.1 (D+)", 6, "[Styx] Show - S01E01 (NF WEB-DL 1080p).mkv", "German 5.1 (Disney+)"),
+        ("de", "German 5.1 (Bilibili Com)", 6, "[Styx] Show - S01E01 (CR WEB-DL 1080p).mkv", "German 5.1 (Bilibili)"),
+        ("de", "German 5.1 (NF WEB-DL)", 6, "[Styx] Show - S01E01 (DSNP WEB-DL 1080p).mkv", "German 5.1 (Netflix)"),
+        ("de", "German 5.1 - Netflix", 6, "[Styx] Show - S01E01 (DSNP WEB-DL 1080p).mkv", "German 5.1 (Netflix)"),
+        ("de", "German 5.1 (Netflix)", 6, "[Netaro] Show - S01E01 (BD 1080p HEVC).mkv", "German 5.1 (Netflix)"),
+        ("ja", "Japanese (Stereo)", 2, "[Group] Show - 01 [1080p CR].mkv", "Japanese 2.0 (Crunchyroll)"),
+        ("en", "English (DDP 5.1)", 6, "[Netaro] Show - S01E01 (BD 1080p HEVC).mkv", "English 5.1"),
+    ],
+)
+def test_audio_normalization_preserves_existing_source_provenance(
+    language: str,
+    title: str,
+    channels: int,
+    filename: str,
+    expected: str,
+) -> None:
+    track = cast(TrackInfo, Track(language, title, channels=channels))
+    if channels == 6:
+        track = cast(
+            TrackInfo,
+            SimpleNamespace(
+                sanitized_lang=Language.get(language),
+                title=title,
+                type="AUDIO",
+                raw_ffprobe=SimpleNamespace(channels=6, channel_layout="5.1(side)", disposition={}),
+            ),
+        )
+    selected = SelectedTrack(track, Path(filename))
+    assert normalize_audio_title(selected) == expected
+
+
 def test_first_recognized_service_source_is_used() -> None:
     assert source_label("Show.S01E01.WEB-DL.AMZN.mkv") == "Amazon"
 
