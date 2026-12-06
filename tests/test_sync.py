@@ -21,8 +21,8 @@ from muxtools_styx import sync as sync_module
 from muxtools_styx.batch import BatchValidationError, process_batch
 from muxtools_styx.mux import execute_mux_plan, plan_mux
 from muxtools_styx.plan import MuxPlan, format_mux_plan
-from muxtools_styx.preview import SyncPreviewResult, render_sync_preview
-from muxtools_styx.selection import MuxOptions, SyncOptions, TrackOptions, validate_options
+from muxtools_styx.preview import MuxPreviewResult, render_mux_preview
+from muxtools_styx.selection import MuxOptions, SyncOptions, TrackOptions, TransformOptions, validate_options
 from muxtools_styx.sync import (
     AudioCorrelation,
     SyncRejectedError,
@@ -529,22 +529,21 @@ def test_end_to_end_auto_sync_mux_and_preview(tmp_path: Path) -> None:
     assert produced == out_mkv.resolve() and produced.is_file()
 
     preview_mp4 = tmp_path / "preview.mp4"
-    preview = render_sync_preview(
-        target,
-        donor=donor,
+    preview = render_mux_preview(
+        plan,
+        opts,
         output=preview_mp4,
-        sync=SyncOptions(auto_sync=True),
         start_seconds=2.0,
         duration_seconds=5.0,
-        audio_language="de",
-        burn_subs=True,
         height=360,
     )
-    assert isinstance(preview, SyncPreviewResult)
+    assert isinstance(preview, MuxPreviewResult)
     assert preview.output == preview_mp4.resolve() and preview_mp4.is_file()
+    assert preview.audio.source == "donor" and preview.audio.final_language == "de"
     assert preview.audio_sync_ms == -1001
     assert preview.sub_sync_ms == -1001
     assert preview.burned_subtitles is True
+    assert preview.restyled_subtitles is False
 
     probed = ParsedFile.from_file(preview_mp4)
     v_tracks = probed.find_tracks(type=TrackType.VIDEO)
@@ -552,3 +551,21 @@ def test_end_to_end_auto_sync_mux_and_preview(tmp_path: Path) -> None:
     assert len(v_tracks) == 1 and v_tracks[0].codec_name == "h264"
     assert v_tracks[0].raw_ffprobe.pix_fmt == "yuv420p"
     assert len(a_tracks) == 1 and a_tracks[0].codec_name == "aac"
+
+    # Single-file preview (no donor) with subtitle restyling enabled works without mutating Setup or CWD.
+    single_opts = MuxOptions(transforms=TransformOptions(restyle_subs=True, restyle_languages=("de",)))
+    single_plan = plan_mux(donor, options=single_opts, outfile=tmp_path / "single.mkv")
+    assert any(t.kind == "subtitle" and t.will_restyle for t in single_plan.tracks)
+    single_preview_mp4 = tmp_path / "single_preview.mp4"
+    single_preview = render_mux_preview(
+        single_plan,
+        single_opts,
+        output=single_preview_mp4,
+        start_seconds=2.0,
+        duration_seconds=4.0,
+        height=360,
+    )
+    assert single_preview.donor is None
+    assert single_preview.output == single_preview_mp4.resolve() and single_preview_mp4.is_file()
+    assert single_preview.burned_subtitles is True
+    assert single_preview.restyled_subtitles is True

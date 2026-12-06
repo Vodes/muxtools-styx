@@ -1,54 +1,41 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
+from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from muxtools import ParsedFile, TrackInfo, TrackType, get_executable
+from muxtools import ParsedFile, Setup, TrackType, get_executable
 from pydantic import BaseModel, ConfigDict
 
-from .selection import (
-    SyncOptions,
-    _is_attached_pic,
-    canonical_language,
-    canonical_languages,
-    is_audio_companion_subtitle,
-    matches_any_language,
-    mkvmerge_track_id,
-)
-from .sync import (
-    SyncPlan,
-    SyncRejectedError,
-    SyncSource,
-    resolve_sync_plan,
-)
+from .plan import MuxPlan, TrackPlan
+from .selection import MuxOptions
+from .subtitles import transform_planned_subtitles
+from .sync import SyncPlan, SyncRejectedError
 
 _BITMAP_SUB_CODECS = frozenset({"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"})
 _ASS_SUB_CODECS = frozenset({"ass", "ssa"})
 
 
-class SyncPreviewResult(BaseModel):
+class MuxPreviewResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     output: Path
     target: Path
-    donor: Path
-    synced_source: SyncSource
+    donor: Path | None = None
     start_seconds: float
     duration_seconds: float
-    video_source: SyncSource
-    video_track_index: int
-    audio_source: SyncSource
-    audio_track_index: int
-    audio_language: str
-    audio_sync_ms: int
-    subtitle_source: SyncSource | None = None
-    subtitle_track_index: int | None = None
-    subtitle_language: str | None = None
+    video: TrackPlan
+    audio: TrackPlan
+    audio_sync_ms: int = 0
+    subtitle: TrackPlan | None = None
     sub_sync_ms: int = 0
     burned_subtitles: bool = False
+    restyled_subtitles: bool = False
     sync: SyncPlan | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -76,13 +63,13 @@ def _container_duration_seconds(parsed: ParsedFile) -> float | None:
 
 
 def _resolve_preview_window(
-    reference_info: ParsedFile,
+    video_source_info: ParsedFile,
     start_seconds: float | None,
     duration_seconds: float,
 ) -> tuple[float, float]:
     if duration_seconds <= 0.0 or duration_seconds > 120.0:
         raise ValueError("duration_seconds must be between 0 and 120 seconds")
-    total_duration = _container_duration_seconds(reference_info)
+    total_duration = _container_duration_seconds(video_source_info)
     if start_seconds is None:
         if total_duration is None or total_duration >= 180.0:
             resolved_start = 120.0
@@ -102,161 +89,124 @@ def _resolve_preview_window(
     return round(resolved_start, 3), round(effective_duration, 3)
 
 
-def _pick_preview_audio(
-    synced_info: ParsedFile,
-    *,
-    audio_track: int | None,
-    audio_language: str | None,
-    preferred_index: int | None,
-    treat_enm_as_english: bool,
-) -> TrackInfo:
-    audio_tracks = list(synced_info.find_tracks(type=TrackType.AUDIO))
+def _pick_planned_audio(plan: MuxPlan, audio_index: int | None) -> TrackPlan:
+    audio_tracks = [track for track in plan.tracks if track.kind == "audio"]
     if not audio_tracks:
-        raise ValueError(f"synced source has no audio track: {synced_info.source}")
-    if audio_track is not None:
+        raise ValueError("mux plan contains no audio track to preview")
+    if audio_index is not None:
+        if audio_index < 0 or audio_index >= len(audio_tracks):
+            raise ValueError(f"audio_index {audio_index} is out of range (plan has {len(audio_tracks)} audio track(s))")
+        return audio_tracks[audio_index]
+    if plan.sync is not None:
         for track in audio_tracks:
-            if track.relative_index == audio_track:
-                return track
-        raise ValueError(f"audio track {audio_track} does not exist in {synced_info.source.name}")
-    if audio_language is not None:
-        wanted = canonical_languages((audio_language,))
-        for track in audio_tracks:
-            if matches_any_language(track, wanted, treat_enm_as_english=treat_enm_as_english):
-                return track
-        raise ValueError(f"no audio track matching language '{audio_language}' in {synced_info.source.name}")
-    if preferred_index is not None:
-        for track in audio_tracks:
-            if track.index == preferred_index:
+            if track.source == plan.sync.synced_source:
                 return track
     return audio_tracks[0]
 
 
-def _pick_preview_subtitle(
-    synced_info: ParsedFile,
-    *,
-    sub_track: int | None,
-    sub_language: str | None,
-    treat_enm_as_english: bool,
-) -> TrackInfo | None:
-    sub_tracks = list(synced_info.find_tracks(type=TrackType.SUB))
-    if not sub_tracks:
-        if sub_track is not None or sub_language is not None:
-            raise ValueError(f"synced source has no subtitle track: {synced_info.source}")
+def _pick_planned_subtitle(plan: MuxPlan, sub_index: int | None, *, burn_subs: bool) -> TrackPlan | None:
+    if not burn_subs:
         return None
-    if sub_track is not None:
-        for track in sub_tracks:
-            if track.relative_index == sub_track:
+    sub_tracks = [track for track in plan.tracks if track.kind == "subtitle"]
+    if not sub_tracks:
+        if sub_index is not None:
+            raise ValueError("mux plan contains no subtitle track to preview")
+        return None
+    if sub_index is not None:
+        if sub_index < 0 or sub_index >= len(sub_tracks):
+            raise ValueError(f"sub_index {sub_index} is out of range (plan has {len(sub_tracks)} subtitle track(s))")
+        return sub_tracks[sub_index]
+    if plan.sync is not None:
+        synced_subs = [track for track in sub_tracks if track.source == plan.sync.synced_source]
+        for track in synced_subs:
+            if not track.final_forced:
                 return track
-        raise ValueError(f"subtitle track {sub_track} does not exist in {synced_info.source.name}")
-    if sub_language is not None:
-        wanted = canonical_languages((sub_language,))
-        matching = [track for track in sub_tracks if matches_any_language(track, wanted, treat_enm_as_english=treat_enm_as_english)]
-        if not matching:
-            raise ValueError(f"no subtitle track matching language '{sub_language}' in {synced_info.source.name}")
-        for track in matching:
-            if not is_audio_companion_subtitle(track):
-                return track
-        return matching[0]
+        if synced_subs:
+            return synced_subs[0]
     for track in sub_tracks:
-        if not is_audio_companion_subtitle(track):
+        if not track.final_forced:
             return track
     return sub_tracks[0]
 
 
-def render_sync_preview(
-    target: Path,
+@contextmanager
+def _isolated_setup_workdir(work_dir: Path):
+    """Run muxtools workdir-using helpers without mutating caller Setup or creating CWD _workdir."""
+    previous = os.environ.get("vof_setup")
+    try:
+        Setup(
+            episode="preview",
+            show_name="preview",
+            out_dir=str(work_dir),
+            work_dir=str(work_dir),
+            clean_work_dirs=False,
+        )
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("vof_setup", None)
+        else:
+            os.environ["vof_setup"] = previous
+
+
+def _resolve_track_sync(
+    track: TrackPlan,
+    plan: MuxPlan,
+    override: int | None,
     *,
-    donor: Path,
+    use_measured: bool,
+) -> int:
+    if override is not None:
+        return override
+    if plan.sync is not None and plan.sync.status == "rejected":
+        if use_measured and plan.sync.measured_ms is not None and track.source == plan.sync.synced_source:
+            return round(plan.sync.measured_ms)
+        raise SyncRejectedError(plan.sync)
+    return track.sync_ms
+
+
+def render_mux_preview(
+    plan: MuxPlan,
+    options: MuxOptions | None = None,
+    *,
     output: Path,
-    sync: SyncOptions | None = None,
     start_seconds: float | None = None,
     duration_seconds: float = 20.0,
-    use_measured: bool = False,
-    keep_video: bool = False,
-    audio_track: int | None = None,
-    audio_language: str | None = None,
+    audio_index: int | None = None,
+    sub_index: int | None = None,
     burn_subs: bool = True,
-    sub_track: int | None = None,
-    sub_language: str | None = None,
+    audio_sync_override: int | None = None,
+    sub_sync_override: int | None = None,
+    use_measured: bool = False,
     height: int = 720,
     overwrite: bool = False,
-    treat_enm_as_english: bool = True,
-) -> SyncPreviewResult:
-    """Render a short browser-playable MP4 preview using mkvmerge's exact --sync semantics."""
-    sync_options = sync or SyncOptions()
-    if use_measured and not sync_options.auto_sync:
-        raise ValueError("use_measured requires auto_sync")
+) -> MuxPreviewResult:
+    """Render a short browser-playable MP4 preview directly from a planned ``MuxPlan``."""
+    mux_options = options or MuxOptions()
     if height < 144 or height > 2160:
         raise ValueError("height must be between 144 and 2160")
 
-    target_path = target.expanduser().resolve()
-    donor_path = donor.expanduser().resolve()
     output_path = output.expanduser().resolve()
-    if not target_path.is_file():
-        raise FileNotFoundError(f"target file does not exist: {target_path}")
-    if not donor_path.is_file():
-        raise FileNotFoundError(f"donor file does not exist: {donor_path}")
-    if target_path == donor_path:
-        raise ValueError("donor file cannot be the same as target file")
     if output_path.exists() and not overwrite:
         raise FileExistsError(f"output already exists: {output_path}")
 
-    target_info = ParsedFile.from_file(target_path, render_sync_preview)
-    donor_info = ParsedFile.from_file(donor_path, render_sync_preview)
-
-    video_source: SyncSource = "donor" if keep_video else "target"
-    synced_source: SyncSource = "target" if keep_video else "donor"
-    reference_info = donor_info if keep_video else target_info
-    synced_info = target_info if keep_video else donor_info
-
-    video_tracks = [track for track in reference_info.find_tracks(type=TrackType.VIDEO) if not _is_attached_pic(track)]
+    video_tracks = [track for track in plan.tracks if track.kind == "video"]
     if not video_tracks:
-        raise ValueError(f"video source has no video track: {reference_info.source}")
-    video_track = video_tracks[0]
+        raise ValueError("mux plan contains no video track to preview")
+    chosen_video = video_tracks[0]
+    chosen_audio = _pick_planned_audio(plan, audio_index)
+    chosen_sub = _pick_planned_subtitle(plan, sub_index, burn_subs=burn_subs)
 
-    sync_plan = resolve_sync_plan(
-        target_info,
-        donor_info,
-        sync_options,
-        keep_video=keep_video,
-        apply_to_audio=True,
-        apply_to_subs=True,
-        treat_enm_as_english=treat_enm_as_english,
-    )
-    preferred_audio_idx = sync_plan.synced_audio_index if sync_plan is not None else None
-    effective_audio_sync = 0
-    effective_sub_sync = 0
-    if sync_plan is not None:
-        if sync_plan.status in {"matched", "manual"}:
-            effective_audio_sync = sync_plan.applied_audio_ms
-            effective_sub_sync = sync_plan.applied_sub_ms
-        elif sync_plan.status == "rejected":
-            if use_measured and sync_plan.measured_ms is not None:
-                measured_int = round(sync_plan.measured_ms)
-                effective_audio_sync = measured_int
-                effective_sub_sync = measured_int
-            else:
-                raise SyncRejectedError(sync_plan)
+    if plan.sync is not None and plan.sync.status == "rejected":
+        has_override = audio_sync_override is not None or sub_sync_override is not None
+        if not has_override and not (use_measured and plan.sync.measured_ms is not None):
+            raise SyncRejectedError(plan.sync)
 
-    chosen_audio = _pick_preview_audio(
-        synced_info,
-        audio_track=audio_track,
-        audio_language=audio_language,
-        preferred_index=preferred_audio_idx,
-        treat_enm_as_english=treat_enm_as_english,
-    )
-    chosen_sub = (
-        _pick_preview_subtitle(
-            synced_info,
-            sub_track=sub_track,
-            sub_language=sub_language,
-            treat_enm_as_english=treat_enm_as_english,
-        )
-        if burn_subs
-        else None
-    )
+    effective_audio_sync = _resolve_track_sync(chosen_audio, plan, audio_sync_override, use_measured=use_measured)
+    effective_sub_sync = _resolve_track_sync(chosen_sub, plan, sub_sync_override, use_measured=use_measured) if chosen_sub is not None else 0
 
-    resolved_start, resolved_duration = _resolve_preview_window(reference_info, start_seconds, duration_seconds)
+    video_info = ParsedFile.from_file(chosen_video.source_file, render_mux_preview, allow_mkvmerge_warning=False)
+    resolved_start, resolved_duration = _resolve_preview_window(video_info, start_seconds, duration_seconds)
     end_seconds = resolved_start + resolved_duration
 
     mkvmerge = get_executable("mkvmerge")
@@ -267,8 +217,45 @@ def render_sync_preview(
         tmp_dir = Path(tmp_str)
         clip_mkv = tmp_dir / "clip.mkv"
 
-        ref_vid_id = mkvmerge_track_id(video_track)
-        sync_aud_id = mkvmerge_track_id(chosen_audio)
+        restyled_sub_file: Path | None = None
+        restyled_fonts: list[Path] = []
+        restyled = False
+        if chosen_sub is not None and chosen_sub.will_restyle:
+            work_dir = tmp_dir / "restyle"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            with _isolated_setup_workdir(work_dir):
+                # Passing empty attachments makes transform_planned_subtitles collect all required fonts
+                # (system/Gandhi + source container fonts) so the preview MKV stays self-contained.
+                sub_tracks, font_files, _ = transform_planned_subtitles(
+                    (chosen_sub,),
+                    (),
+                    fix_tags=mux_options.transforms.fix_tags,
+                )
+            if sub_tracks:
+                restyled_sub_file = Path(sub_tracks[0].file)
+                restyled_fonts = [Path(font.file) for font in font_files if Path(font.file).is_file()]
+                restyled = True
+
+        # Group passthrough selections by source file so single-file previews pass the input once.
+        source_order: list[Path] = []
+        source_video: dict[Path, list[int]] = defaultdict(list)
+        source_audio: dict[Path, list[tuple[int, int]]] = defaultdict(list)
+        source_sub: dict[Path, list[tuple[int, int, str]]] = defaultdict(list)
+
+        def _register_source(path: Path) -> None:
+            if path not in source_order:
+                source_order.append(path)
+
+        _register_source(chosen_video.source_file)
+        source_video[chosen_video.source_file].append(chosen_video.mkvmerge_id)
+
+        _register_source(chosen_audio.source_file)
+        source_audio[chosen_audio.source_file].append((chosen_audio.mkvmerge_id, effective_audio_sync))
+
+        if chosen_sub is not None and restyled_sub_file is None:
+            _register_source(chosen_sub.source_file)
+            source_sub[chosen_sub.source_file].append((chosen_sub.mkvmerge_id, effective_sub_sync, chosen_sub.codec))
+
         mkv_cmd: list[str] = [
             mkvmerge,
             "-o",
@@ -277,36 +264,55 @@ def render_sync_preview(
             f"parts:{_format_mkvmerge_time(resolved_start)}-{_format_mkvmerge_time(end_seconds)}",
             "--no-chapters",
             "--no-global-tags",
-            "--video-tracks",
-            str(ref_vid_id),
-            "--no-audio",
-            "--no-subtitles",
-            "--no-attachments",
-            str(reference_info.source),
-            "--no-video",
-            "--audio-tracks",
-            str(sync_aud_id),
         ]
-        if effective_audio_sync != 0:
-            mkv_cmd.extend(("--sync", f"{sync_aud_id}:{effective_audio_sync}"))
-        if chosen_sub is not None:
-            sync_sub_id = mkvmerge_track_id(chosen_sub)
-            mkv_cmd.extend(("--subtitle-tracks", str(sync_sub_id)))
-            if effective_sub_sync != 0:
-                mkv_cmd.extend(("--sync", f"{sync_sub_id}:{effective_sub_sync}"))
-            if chosen_sub.codec_name.casefold() not in _ASS_SUB_CODECS:
+
+        for source_path in source_order:
+            v_ids = source_video.get(source_path, [])
+            a_entries = source_audio.get(source_path, [])
+            s_entries = source_sub.get(source_path, [])
+
+            if v_ids:
+                mkv_cmd.extend(("--video-tracks", ",".join(str(tid) for tid in v_ids)))
+            else:
+                mkv_cmd.append("--no-video")
+
+            if a_entries:
+                mkv_cmd.extend(("--audio-tracks", ",".join(str(tid) for tid, _ in a_entries)))
+                for tid, sync_ms in a_entries:
+                    if sync_ms != 0:
+                        mkv_cmd.extend(("--sync", f"{tid}:{sync_ms}"))
+            else:
+                mkv_cmd.append("--no-audio")
+
+            keep_source_attachments = False
+            if s_entries:
+                mkv_cmd.extend(("--subtitle-tracks", ",".join(str(tid) for tid, _, _ in s_entries)))
+                for tid, sync_ms, codec in s_entries:
+                    if sync_ms != 0:
+                        mkv_cmd.extend(("--sync", f"{tid}:{sync_ms}"))
+                    if codec.casefold() in _ASS_SUB_CODECS:
+                        keep_source_attachments = True
+            else:
+                mkv_cmd.append("--no-subtitles")
+
+            if not keep_source_attachments:
                 mkv_cmd.append("--no-attachments")
-        else:
-            mkv_cmd.extend(("--no-subtitles", "--no-attachments"))
-        mkv_cmd.extend(("--no-chapters", "--no-global-tags", str(synced_info.source)))
+            mkv_cmd.extend(("--no-chapters", "--no-global-tags", str(source_path)))
+
+        if restyled_sub_file is not None:
+            if effective_sub_sync != 0:
+                mkv_cmd.extend(("--sync", f"0:{effective_sub_sync}"))
+            mkv_cmd.append(str(restyled_sub_file))
+            for font_path in restyled_fonts:
+                mkv_cmd.extend(("--attach-file", str(font_path)))
 
         mkv_proc = subprocess.run(mkv_cmd, capture_output=True, text=True, check=False)
         # mkvmerge returns 1 for non-fatal warnings (such as trimmed negative timestamps) and 2 for errors.
         if mkv_proc.returncode not in (0, 1) or not clip_mkv.is_file():
             detail = (mkv_proc.stderr or mkv_proc.stdout).strip()
-            raise RuntimeError(f"mkvmerge failed creating sync preview clip (exit {mkv_proc.returncode}): {detail}")
+            raise RuntimeError(f"mkvmerge failed creating preview clip (exit {mkv_proc.returncode}): {detail}")
 
-        clip_info = ParsedFile.from_file(clip_mkv, render_sync_preview, allow_mkvmerge_warning=False)
+        clip_info = ParsedFile.from_file(clip_mkv, render_mux_preview, allow_mkvmerge_warning=False)
         if not clip_info.find_tracks(type=TrackType.AUDIO):
             raise ValueError("preview window contains no audio after applying sync offset; try a later start time")
         has_clip_subs = chosen_sub is not None and bool(clip_info.find_tracks(type=TrackType.SUB))
@@ -315,8 +321,8 @@ def render_sync_preview(
         ff_cmd: list[str] = [ffmpeg, "-y", "-v", "error", "-i", "clip.mkv"]
         burned = False
         if chosen_sub is not None and has_clip_subs:
-            codec = chosen_sub.codec_name.casefold()
-            if codec in _BITMAP_SUB_CODECS:
+            codec = chosen_sub.codec.casefold()
+            if codec in _BITMAP_SUB_CODECS and not restyled:
                 ff_cmd.extend(
                     (
                         "-filter_complex",
@@ -364,30 +370,25 @@ def render_sync_preview(
         ff_proc = subprocess.run(ff_cmd, cwd=tmp_dir, capture_output=True, text=True, check=False)
         if ff_proc.returncode != 0 or not tmp_mp4.is_file():
             detail = (ff_proc.stderr or ff_proc.stdout).strip()
-            raise RuntimeError(f"ffmpeg failed rendering sync preview (exit {ff_proc.returncode}): {detail}")
+            raise RuntimeError(f"ffmpeg failed rendering preview (exit {ff_proc.returncode}): {detail}")
 
         shutil.copyfile(tmp_mp4, output_path)
 
-    return SyncPreviewResult(
+    return MuxPreviewResult(
         output=output_path,
-        target=target_path,
-        donor=donor_path,
-        synced_source=synced_source,
+        target=plan.target,
+        donor=plan.donor,
         start_seconds=resolved_start,
         duration_seconds=resolved_duration,
-        video_source=video_source,
-        video_track_index=video_track.index,
-        audio_source=synced_source,
-        audio_track_index=chosen_audio.index,
-        audio_language=canonical_language(chosen_audio),
+        video=chosen_video,
+        audio=chosen_audio,
         audio_sync_ms=effective_audio_sync,
-        subtitle_source=synced_source if burned and chosen_sub is not None else None,
-        subtitle_track_index=chosen_sub.index if burned and chosen_sub is not None else None,
-        subtitle_language=canonical_language(chosen_sub) if burned and chosen_sub is not None else None,
+        subtitle=chosen_sub if burned else None,
         sub_sync_ms=effective_sub_sync if burned and chosen_sub is not None else 0,
         burned_subtitles=burned,
-        sync=sync_plan,
+        restyled_subtitles=burned and restyled,
+        sync=plan.sync,
     )
 
 
-__all__ = ["SyncPreviewResult", "render_sync_preview"]
+__all__ = ["MuxPreviewResult", "render_mux_preview"]

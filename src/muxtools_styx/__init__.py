@@ -2,9 +2,9 @@ from .batch import BatchMatch, BatchPreflight, BatchResult, preflight_batch, pro
 from .cli import main
 from .mux import execute_mux_plan, plan_mux, process_mux
 from .plan import AttachmentPlan, MuxPlan, SyncPlan, TrackPlan
-from .preview import SyncPreviewResult, render_sync_preview
+from .preview import MuxPreviewResult, render_mux_preview
 from .selection import MuxOptions, SyncOptions, TrackOptions, TransformOptions
-from .sync import KNOWN_FRAME_OFFSETS, SyncRejectedError, resolve_auto_sync
+from .sync import KNOWN_FRAME_OFFSETS, SyncRejectedError, resolve_auto_sync, resolve_sync_plan
 
 __version__: str
 __version_tuple__: tuple[int | str, ...]
@@ -23,9 +23,9 @@ __all__ = [
     "BatchResult",
     "MuxOptions",
     "MuxPlan",
+    "MuxPreviewResult",
     "SyncOptions",
     "SyncPlan",
-    "SyncPreviewResult",
     "SyncRejectedError",
     "TrackOptions",
     "TrackPlan",
@@ -36,6 +36,7 @@ __all__ = [
     "preflight_batch",
     "process_batch",
     "process_mux",
-    "render_sync_preview",
+    "render_mux_preview",
     "resolve_auto_sync",
+    "resolve_sync_plan",
 ]

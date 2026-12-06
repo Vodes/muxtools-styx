@@ -23,7 +23,7 @@ from .mux import (
     resolve_output_template,
 )
 from .plan import format_mux_plan
-from .preview import SyncPreviewResult, render_sync_preview
+from .preview import MuxPreviewResult, render_mux_preview
 from .selection import MuxOptions, Selection, SyncOptions, TrackOptions, TransformOptions, validate_options
 from .sync import DEFAULT_FRAME_TOLERANCE, DEFAULT_MIN_STANDARD_SCORE, SyncRejectedError, format_sync_plan
 
@@ -443,70 +443,98 @@ def batch(
     _emit(result.to_dict(), "\n".join(f"Output: {path.resolve()}" for path in result.outputs))
 
 
-@app.command(name="sync-preview")
-def sync_preview(
+@app.command(name="preview")
+def preview(
     target: Path,
     *,
-    donor: Path,
+    donor: Path | None = None,
+    supplemental_info: str | None = None,
+    donor_supplemental_info: str | None = None,
     output: Annotated[Path, Parameter(name=["--output", "-o"])],
+    overwrite: bool = False,
     start: Annotated[float | None, Parameter(help="Start time in seconds for the preview window.")] = None,
     duration: Annotated[float, Parameter(help="Duration in seconds of the preview clip (1-120).")] = 20.0,
+    audio_index: Annotated[int | None, Parameter(help="0-based index among kept audio tracks in the mux plan.")] = None,
+    sub_index: Annotated[int | None, Parameter(help="0-based index among kept subtitle tracks in the mux plan.")] = None,
+    burn_subs: Annotated[bool, Parameter(help="Burn the selected kept subtitle track into the preview video.")] = True,
+    audio_sync_override: Annotated[int | None, Parameter(help="Override audio sync in milliseconds for this preview clip.")] = None,
+    sub_sync_override: Annotated[int | None, Parameter(help="Override subtitle sync in milliseconds for this preview clip.")] = None,
+    use_measured: Annotated[bool, Parameter(help="When --auto-sync rejects an offset, preview the raw measured offset instead of failing.")] = False,
+    height: Annotated[int, Parameter(help="Output video height in pixels (144-2160).")] = 720,
+    keep_video: bool = False,
+    keep_audio: bool = False,
+    fill_audio: bool = False,
+    best_audio: bool = False,
+    keep_subs: bool = False,
+    keep_subs_missing_languages: bool = False,
+    keep_non_english: bool = False,
+    discard_new_subs: bool = False,
+    remove_unnecessary: bool = False,
+    audio_language: tuple[str, ...] = (),
+    sub_language: tuple[str, ...] = (),
+    restyle_subs: bool = False,
+    restyle_language: tuple[str, ...] = (),
+    fix_tags: bool = False,
+    normalize_track_names: bool = False,
+    tpp: bool = False,
     audio_sync: int = 0,
     sub_sync: int = 0,
     auto_sync: AutoSyncOpt = False,
-    use_measured: Annotated[bool, Parameter(help="When --auto-sync rejects an offset, preview the raw measured offset instead of failing.")] = False,
     auto_sync_tolerance: AutoSyncToleranceOpt = DEFAULT_FRAME_TOLERANCE,
     auto_sync_min_score: AutoSyncMinScoreOpt = DEFAULT_MIN_STANDARD_SCORE,
     auto_sync_offset: AutoSyncOffsetOpt = (),
-    keep_video: bool = False,
-    audio_track: Annotated[int | None, Parameter(help="Relative audio track index on the synced source.")] = None,
-    audio_language: Annotated[str | None, Parameter(help="Preferred audio language on the synced source.")] = None,
-    burn_subs: Annotated[bool, Parameter(help="Burn a subtitle track from the synced source into the preview video.")] = True,
-    sub_track: Annotated[int | None, Parameter(help="Relative subtitle track index on the synced source.")] = None,
-    sub_language: Annotated[str | None, Parameter(help="Preferred subtitle language on the synced source.")] = None,
-    height: Annotated[int, Parameter(help="Output video height in pixels (144-2160).")] = 720,
-    overwrite: bool = False,
-    treat_enm_as_english: Annotated[bool, Parameter(help="Treat enm (Honorifics) tracks as English when matching languages.")] = True,
+    treat_enm_as_english: Annotated[bool, Parameter(help="Treat enm (Honorifics) tracks as English for selection and restyling.")] = True,
 ) -> None:
-    """Render a short browser-playable MP4 clip to visually verify audio and subtitle sync."""
-    sync_options = SyncOptions(
-        audio_sync=audio_sync,
-        sub_sync=sub_sync,
-        auto_sync=auto_sync,
-        auto_sync_tolerance=auto_sync_tolerance,
-        auto_sync_min_score=auto_sync_min_score,
-        extra_known_offsets=auto_sync_offset,
-    )
-    result = render_sync_preview(
+    """Render a short browser-playable MP4 clip previewing a planned mux (tracks, restyling, and sync)."""
+    if use_measured and not auto_sync:
+        raise ValueError("use_measured requires auto_sync")
+    options = _options(**{key: value for key, value in locals().items() if key in _options.__annotations__})
+    validate_options(options, donor, target=target, donor_supplemental_info=donor_supplemental_info, warn_unused=False)
+    plan = plan_mux(
         target,
         donor=donor,
+        supplemental_info=supplemental_info,
+        donor_supplemental_info=donor_supplemental_info,
+        options=options,
+        out_dir=_DEFAULT_OUT_DIR,
+        out_name=_DEFAULT_OUT_NAME,
+        mkv_title=_DEFAULT_MKV_TITLE,
+        allow_implicit_in_place=False,
+        check_output_conflicts=False,
+        _warn_options=False,
+    )
+    result = render_mux_preview(
+        plan,
+        options,
         output=output,
-        sync=sync_options,
         start_seconds=start,
         duration_seconds=duration,
-        use_measured=use_measured,
-        keep_video=keep_video,
-        audio_track=audio_track,
-        audio_language=audio_language,
+        audio_index=audio_index,
+        sub_index=sub_index,
         burn_subs=burn_subs,
-        sub_track=sub_track,
-        sub_language=sub_language,
+        audio_sync_override=audio_sync_override,
+        sub_sync_override=sub_sync_override,
+        use_measured=use_measured,
         height=height,
         overwrite=overwrite,
-        treat_enm_as_english=treat_enm_as_english,
     )
-    _emit(result.to_dict(), _format_sync_preview(result))
+    _emit(result.to_dict(), _format_mux_preview(result))
 
 
-def _format_sync_preview(result: SyncPreviewResult) -> str:
+def _format_mux_preview(result: MuxPreviewResult) -> str:
+    audio_title = f" '{result.audio.final_title}'" if result.audio.final_title else ""
     lines = [
         f"Preview: {result.output}",
         f"Window: {result.start_seconds:.1f}s + {result.duration_seconds:.1f}s",
-        f"Audio: [{result.audio_source}] #{result.audio_track_index} ({result.audio_language}) sync={result.audio_sync_ms:+d}ms",
+        f"Video: [{result.video.source}] #{result.video.index} {result.video.codec}",
+        f"Audio: [{result.audio.source}] #{result.audio.index} ({result.audio.final_language}){audio_title} sync={result.audio_sync_ms:+d}ms",
     ]
-    if result.burned_subtitles and result.subtitle_track_index is not None:
+    if result.burned_subtitles and result.subtitle is not None:
+        sub_title = f" '{result.subtitle.final_title}'" if result.subtitle.final_title else ""
+        restyle_part = ", restyled" if result.restyled_subtitles else ""
         lines.append(
-            f"Subtitles: [{result.subtitle_source}] #{result.subtitle_track_index} ({result.subtitle_language}) sync={result.sub_sync_ms:+d}ms (burned)"
+            f"Subtitles: [{result.subtitle.source}] #{result.subtitle.index} ({result.subtitle.final_language}){sub_title}"
+            f" sync={result.sub_sync_ms:+d}ms (burned{restyle_part})"
         )
     if result.sync is not None:
         lines.extend(format_sync_plan(result.sync))
