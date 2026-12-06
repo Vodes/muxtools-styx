@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import numpy as np
 import pytest
 from muxtools import AudioFormat, ParsedFile, TimeScale, TrackInfo, TrackType, get_executable, resolve_timesource_and_scale
 from muxtools.utils.log import logger as muxtools_logger
@@ -26,6 +27,7 @@ from muxtools_styx.selection import MuxOptions, SyncOptions, TrackOptions, Trans
 from muxtools_styx.sync import (
     AudioCorrelation,
     SyncRejectedError,
+    find_offset_between_buffers,
     match_known_offset,
     resolve_auto_sync,
     select_sync_audio_pair,
@@ -489,6 +491,31 @@ def _make_synthetic_mkv(path: Path, *, lead_in_seconds: float, include_german: b
     assert proc.returncode in (0, 1), proc.stderr or proc.stdout
     raw_mp4.unlink(missing_ok=True)
     path.with_suffix(".de.aac").unlink(missing_ok=True)
+
+
+def test_find_offset_between_buffers_positive_negative_and_silence() -> None:
+    sr = 8000
+    rng = np.random.default_rng(12345)
+    # Broadband speech-like bursts yield a sharp MFCC cross-correlation peak.
+    envelope = np.repeat(rng.uniform(0.1, 1.0, size=60), sr // 5)
+    base = rng.standard_normal(len(envelope)) * envelope
+    shift_samples = sr  # 1.000s shift
+    delayed = np.concatenate([np.zeros(shift_samples, dtype=np.float64), base[:-shift_samples]])
+
+    neg_offset, neg_score = find_offset_between_buffers(base, delayed, sample_rate=sr, hop_length=64, max_frames=500)
+    assert abs(neg_offset - (-1.0)) <= 0.016
+    assert neg_score > 10.0
+
+    pos_offset, pos_score = find_offset_between_buffers(delayed, base, sample_rate=sr, hop_length=64, max_frames=500)
+    assert abs(pos_offset - 1.0) <= 0.016
+    assert pos_score > 10.0
+
+    silence = np.zeros(sr * 6, dtype=np.float64)
+    nan_offset, nan_score = find_offset_between_buffers(base, silence, sample_rate=sr, hop_length=64, max_frames=500)
+    assert math.isnan(nan_offset) and math.isnan(nan_score)
+
+    with pytest.raises(ValueError, match="Not enough audio"):
+        find_offset_between_buffers(base[:100], base[:100], sample_rate=sr, hop_length=64)
 
 
 def test_end_to_end_auto_sync_mux_and_preview(tmp_path: Path) -> None:

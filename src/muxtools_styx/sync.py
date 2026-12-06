@@ -12,6 +12,9 @@ import numpy as np
 from muxtools import ABCTimestamps, ParsedFile, TimeType, TrackInfo, TrackType, get_executable, resolve_timesource_and_scale
 from muxtools.utils.types import VideoMeta
 from pydantic import BaseModel, ConfigDict
+from scipy.fft import dct, rfft
+from scipy.signal import fftconvolve
+from scipy.signal.windows import hann
 from video_timestamps import VideoTimestamps
 
 from .selection import (
@@ -353,6 +356,111 @@ def _decode_audio_pcm(
     return np.frombuffer(completed.stdout, dtype=np.int16).astype(np.float64)
 
 
+def _hz_to_mel_slaney(freqs: np.ndarray[Any, np.dtype[np.float64]]) -> np.ndarray[Any, np.dtype[np.float64]]:
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = math.log(6.4) / 27.0
+    mels = freqs / f_sp
+    high = freqs >= min_log_hz
+    mels[high] = min_log_mel + np.log(freqs[high] / min_log_hz) / logstep
+    return mels
+
+
+def _mel_to_hz_slaney(mels: np.ndarray[Any, np.dtype[np.float64]]) -> np.ndarray[Any, np.dtype[np.float64]]:
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = math.log(6.4) / 27.0
+    freqs = f_sp * mels
+    high = mels >= min_log_mel
+    freqs[high] = min_log_hz * np.exp(logstep * (mels[high] - min_log_mel))
+    return freqs
+
+
+def _mel_filterbank(sample_rate: int, n_fft: int, n_mels: int = 128) -> np.ndarray[Any, np.dtype[np.float64]]:
+    fftfreqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate)
+    mel_bounds = _hz_to_mel_slaney(np.array([0.0, sample_rate / 2.0], dtype=np.float64))
+    mel_f = _mel_to_hz_slaney(np.linspace(mel_bounds[0], mel_bounds[1], n_mels + 2))
+    fdiff = np.diff(mel_f)
+    ramps = np.subtract.outer(mel_f, fftfreqs)
+    lower = -ramps[:n_mels] / fdiff[:n_mels, np.newaxis]
+    upper = ramps[2:] / fdiff[1:, np.newaxis]
+    weights = np.maximum(0.0, np.minimum(lower, upper))
+    enorm = 2.0 / (mel_f[2 : n_mels + 2] - mel_f[:n_mels])
+    return weights * enorm[:, np.newaxis]
+
+
+def _compute_mfcc(
+    audio: np.ndarray[Any, np.dtype[np.float64]],
+    *,
+    sample_rate: int,
+    n_fft: int,
+    win_length: int,
+    hop_length: int,
+    n_mfcc: int = 26,
+    n_mels: int = 128,
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    if win_length > n_fft:
+        raise ValueError(f"win_length ({win_length}) cannot exceed n_fft ({n_fft})")
+    pad = n_fft // 2
+    padded = np.pad(np.asarray(audio, dtype=np.float64), (pad, pad), mode="constant")
+    n_frames = 1 + (len(padded) - n_fft) // hop_length
+    frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft)[::hop_length][:n_frames]
+    window = np.asarray(hann(win_length, sym=False), dtype=np.float64)
+    lpad = (n_fft - win_length) // 2
+    window_padded = np.pad(window, (lpad, n_fft - win_length - lpad), mode="constant")
+    power_spec = np.abs(rfft(frames * window_padded, n=n_fft, axis=1)) ** 2
+    mel_spec = power_spec @ _mel_filterbank(sample_rate, n_fft, n_mels=n_mels).T
+    log_spec = 10.0 * np.log10(np.maximum(1e-10, mel_spec))
+    log_spec = np.maximum(log_spec, float(np.max(log_spec)) - 80.0)
+    cepstra = np.asarray(dct(log_spec, type=2, axis=1, norm="ortho"), dtype=np.float64)
+    return cepstra[:, :n_mfcc]
+
+
+def find_offset_between_buffers(
+    reference_buffer: np.ndarray[Any, np.dtype[np.float64]],
+    synced_buffer: np.ndarray[Any, np.dtype[np.float64]],
+    *,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    hop_length: int = DEFAULT_HOP_LENGTH,
+    win_length: int = DEFAULT_WIN_LENGTH,
+    nfft: int = DEFAULT_NFFT,
+    max_frames: int = 2000,
+) -> tuple[float, float]:
+    """Return (offset_seconds, standard_score) of synced_buffer relative to reference_buffer."""
+    mfcc1 = _compute_mfcc(reference_buffer, sample_rate=sample_rate, n_fft=nfft, win_length=win_length, hop_length=hop_length)
+    mfcc2 = _compute_mfcc(synced_buffer, sample_rate=sample_rate, n_fft=nfft, win_length=win_length, hop_length=hop_length)
+
+    std1 = np.std(mfcc1, axis=0)
+    std2 = np.std(mfcc2, axis=0)
+    if bool(np.any(std1 < 1e-12)) or bool(np.any(std2 < 1e-12)):
+        return math.nan, math.nan
+
+    mfcc1 = (mfcc1 - np.mean(mfcc1, axis=0)) / std1
+    mfcc2 = (mfcc2 - np.mean(mfcc2, axis=0)) / std2
+
+    correl_nframes = min(len(mfcc1) // 3, len(mfcc2), max_frames)
+    if correl_nframes < 10:
+        raise ValueError("Not enough audio to analyse - audio track is too short for correlation.")
+
+    n1 = len(mfcc1)
+    n2 = len(mfcc2)
+    o_min = correl_nframes - n2
+    o_max = n1 - correl_nframes + 1
+    c = np.zeros(o_max - o_min, dtype=np.float64)
+    ccs_neg = np.asarray(fftconvolve(mfcc2, mfcc1[:correl_nframes][::-1], mode="valid", axes=0), dtype=np.float64)
+    c[o_max:] = np.linalg.norm(ccs_neg[:0:-1], axis=1)
+    ccs_pos = np.asarray(fftconvolve(mfcc1, mfcc2[:correl_nframes][::-1], mode="valid", axes=0), dtype=np.float64)
+    c[:o_max] = np.linalg.norm(ccs_pos, axis=1)
+
+    max_k = int(np.argmax(c))
+    offset_frames = max_k - len(c) if max_k >= o_max else max_k
+    c_std = float(np.std(c))
+    score = math.inf if c_std < 1e-10 else float((c[max_k] - float(np.mean(c))) / c_std)
+    return offset_frames * (hop_length / sample_rate), score
+
+
 def measure_audio_offset(
     reference_file: Path,
     reference_track: TrackInfo,
@@ -369,22 +477,19 @@ def measure_audio_offset(
     correlation_window_seconds: float = DEFAULT_CORRELATION_WINDOW_SECONDS,
 ) -> AudioCorrelation:
     """Measure the timeline offset of synced_file relative to reference_file via MFCC correlation."""
-    from audio_offset_finder.audio_offset_finder import find_offset_between_buffers
-
     ref_buf = _decode_audio_pcm(reference_file, reference_track.index, sample_rate=sample_rate, analysis_seconds=analysis_seconds)
     synced_buf = _decode_audio_pcm(synced_file, synced_track.index, sample_rate=sample_rate, analysis_seconds=analysis_seconds)
     max_frames = max(10, round(correlation_window_seconds * sample_rate / hop_length))
-    result = find_offset_between_buffers(
+    offset_seconds, score = find_offset_between_buffers(
         ref_buf,
         synced_buf,
-        fs=sample_rate,
+        sample_rate=sample_rate,
         hop_length=hop_length,
         win_length=win_length,
         nfft=nfft,
         max_frames=max_frames,
     )
-    raw_pcm_ms = float(result["time_offset"]) * 1000.0
-    score = float(result["standard_score"])
+    raw_pcm_ms = offset_seconds * 1000.0
     # Account for container audio & video delays because ffmpeg raw PCM starts at the first decoded packet,
     # whereas mkvmerge --sync shifts relative to existing container timestamps.
     ref_rel_delay = int(getattr(reference_track, "container_delay", 0) or 0) - reference_video_delay
