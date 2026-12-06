@@ -316,7 +316,21 @@ def process_batch(
     parsed_cache: dict[Path, tuple[ParsedFile, ParsedFile | None, Selection]] = {}
     outputs: list[Path] = []
     plans: list[MuxPlan] = []
-    for match in preflight.matches:
+    total_matches = len(preflight.matches)
+    if on_progress is not None:
+        on_progress({"event": "preflight_start", "total": total_matches})
+    for idx, match in enumerate(preflight.matches, start=1):
+        if on_progress is not None:
+            on_progress(
+                {
+                    "event": "preflight_episode_start",
+                    "index": idx,
+                    "total": total_matches,
+                    "episode": match.episode.label(),
+                    "target": str(match.target),
+                    "donor": None if match.donor is None else str(match.donor),
+                }
+            )
         target_info = ParsedFile.from_file(match.target, process_batch)
         donor_info = ParsedFile.from_file(match.donor, process_batch) if match.donor else None
         match_warnings: list[str] = []
@@ -369,6 +383,20 @@ def process_batch(
         if match_warnings:
             plan = plan.model_copy(update={"warnings": tuple(dict.fromkeys((*match_warnings, *plan.warnings)))})
         plans.append(plan)
+        if on_progress is not None:
+            on_progress(
+                {
+                    "event": "preflight_episode_done",
+                    "index": idx,
+                    "total": total_matches,
+                    "episode": match.episode.label(),
+                    "target": str(plan.target),
+                    "donor": None if plan.donor is None else str(plan.donor),
+                    "output": str(plan.output),
+                    "mode": plan.mode,
+                    "sync_status": None if plan.sync is None else plan.sync.status,
+                }
+            )
 
     collisions = _check_output_collisions(preflight.matches, outputs, overwrite=overwrite, options=mux_options)
     sync_failures = tuple(plan.target for plan in plans if plan.sync is not None and plan.sync.status == "rejected")

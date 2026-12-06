@@ -210,6 +210,18 @@ def mux(
             if (not in_place or mkv_title is not None or options.transforms.fix_tags)
             else None
         )
+        if progress_json:
+            _emit_progress({"event": "preflight_start", "total": 1})
+            _emit_progress(
+                {
+                    "event": "preflight_episode_start",
+                    "index": 1,
+                    "total": 1,
+                    "episode": formatted_episode,
+                    "target": str(target),
+                    "donor": None if donor is None else str(donor),
+                }
+            )
         plan = plan_mux(
             target,
             donor=donor,
@@ -226,6 +238,20 @@ def mux(
             allow_implicit_in_place=allow_implicit_in_place,
             _warn_options=False,
         )
+        if progress_json:
+            _emit_progress(
+                {
+                    "event": "preflight_episode_done",
+                    "index": 1,
+                    "total": 1,
+                    "episode": formatted_episode,
+                    "target": str(plan.target),
+                    "donor": None if plan.donor is None else str(plan.donor),
+                    "output": str(plan.output),
+                    "mode": plan.mode,
+                    "sync_status": None if plan.sync is None else plan.sync.status,
+                }
+            )
         _emit(plan.to_dict(), format_mux_plan(plan))
         return
 
@@ -259,6 +285,17 @@ def mux(
     preview_plan = None
     preview_target_info = None
     if progress_json:
+        _emit_progress({"event": "preflight_start", "total": 1})
+        _emit_progress(
+            {
+                "event": "preflight_episode_start",
+                "index": 1,
+                "total": 1,
+                "episode": formatted_episode,
+                "target": str(target),
+                "donor": None if donor is None else str(donor),
+            }
+        )
         preview_plan, preview_target_info, _, _ = _prepare_mux_plan(
             target,
             donor=donor,
@@ -275,6 +312,19 @@ def mux(
             allow_implicit_in_place=allow_implicit_in_place,
             _warn_options=False,
             _emit_tpp_warning=False,
+        )
+        _emit_progress(
+            {
+                "event": "preflight_episode_done",
+                "index": 1,
+                "total": 1,
+                "episode": formatted_episode,
+                "target": str(preview_plan.target),
+                "donor": None if preview_plan.donor is None else str(preview_plan.donor),
+                "output": str(preview_plan.output),
+                "mode": preview_plan.mode,
+                "sync_status": None if preview_plan.sync is None else preview_plan.sync.status,
+            }
         )
         _emit_progress(
             {

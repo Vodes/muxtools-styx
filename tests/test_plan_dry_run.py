@@ -264,15 +264,43 @@ def test_progress_json_streams_resolved_events_without_polluting_stdout(
     monkeypatch.setattr(ParsedFile, "from_file", lambda path, *_a: _media(Path(path), _default_tracks()))
     monkeypatch.setattr(mux_module, "edit_metadata_in_place", lambda path, *_a, **_k: path)
 
+    code, out, err = _run_cli(monkeypatch, capsys, ["--json", "batch", str(target_dir), "--in-place", "--fix-tags", "--dry-run", "--progress-json"])
+    assert code == 0
+    assert BatchPreflight.model_validate(json.loads(out)).ok
+    dry_batch_events = [json.loads(line)["progress"] for line in err.splitlines() if line.strip().startswith('{"progress":')]
+    assert [e["event"] for e in dry_batch_events] == ["preflight_start", "preflight_episode_start", "preflight_episode_done"]
+    assert dry_batch_events[1]["index"] == 1 and dry_batch_events[1]["total"] == 1
+    assert dry_batch_events[2]["output"] == str(ep1.resolve()) and dry_batch_events[2]["mode"] == "in_place"
+
+    code, out, err = _run_cli(monkeypatch, capsys, ["--json", "mux", str(ep1), "--fix-tags", "--dry-run", "--progress-json"])
+    assert code == 0
+    assert MuxPlan.model_validate(json.loads(out)).mode == "in_place"
+    dry_single_events = [json.loads(line)["progress"] for line in err.splitlines() if line.strip().startswith('{"progress":')]
+    assert [e["event"] for e in dry_single_events] == ["preflight_start", "preflight_episode_start", "preflight_episode_done"]
+
     code, out, err = _run_cli(monkeypatch, capsys, ["--json", "batch", str(target_dir), "--in-place", "--fix-tags", "--progress-json"])
     assert code == 0
     assert json.loads(out) == {"outputs": [str(ep1.resolve())], "skipped": []}
     events = [json.loads(line)["progress"] for line in err.splitlines() if line.strip().startswith('{"progress":')]
-    assert [e["event"] for e in events] == ["batch_start", "episode_start", "episode_done", "batch_done"]
+    assert [e["event"] for e in events] == [
+        "preflight_start",
+        "preflight_episode_start",
+        "preflight_episode_done",
+        "batch_start",
+        "episode_start",
+        "episode_done",
+        "batch_done",
+    ]
 
     code, out, err = _run_cli(monkeypatch, capsys, ["--json", "mux", str(ep1), "--fix-tags", "--progress-json"])
     assert code == 0
     assert json.loads(out) == {"output": str(ep1.resolve())}
     events = [json.loads(line)["progress"] for line in err.splitlines() if line.strip().startswith('{"progress":')]
-    assert [e["event"] for e in events] == ["episode_start", "episode_done"]
-    assert events[0]["output"] == str(ep1.resolve()) and events[0]["mode"] == "in_place"
+    assert [e["event"] for e in events] == [
+        "preflight_start",
+        "preflight_episode_start",
+        "preflight_episode_done",
+        "episode_start",
+        "episode_done",
+    ]
+    assert events[3]["output"] == str(ep1.resolve()) and events[3]["mode"] == "in_place"
