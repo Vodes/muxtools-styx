@@ -12,7 +12,14 @@ from cyclopts import App, Parameter
 from muxtools import ParsedFile, Setup
 from pydantic import ValidationError
 
-from .batch import BatchMatch, BatchPreflight, BatchResult, BatchValidationError, process_batch
+from .batch import (
+    BatchMatch,
+    BatchPreflight,
+    BatchResult,
+    BatchValidationError,
+    parse_episode_sync_overrides,
+    process_batch,
+)
 from .inspect import format_inspection, inspect_file
 from .matching import format_episode, parse_filename
 from .mux import (
@@ -405,6 +412,10 @@ def batch(
     mkv_title: Annotated[str | None, Parameter(help="MKV container title template (defaults to '$show$ - $ep$').")] = None,
     clean_work_dirs: bool = True,
     overwrite: bool = False,
+    episode_sync: Annotated[
+        tuple[str, ...],
+        Parameter(help="Per-episode manual sync override: EP:AUDIO_MS[,SUB_MS] (e.g. 04:-1128 or S01E04:-1128,-1001)."),
+    ] = (),
     policy: PolicyOpt = _DEFAULT_POLICY,
 ) -> None:
     """Preflight and sequentially process an episode directory."""
@@ -414,6 +425,7 @@ def batch(
     resolved_out_name = _DEFAULT_OUT_NAME if out_name is None else out_name
     resolved_mkv_title = _DEFAULT_MKV_TITLE if mkv_title is None else mkv_title
     options = policy.to_mux_options()
+    episode_sync_overrides = parse_episode_sync_overrides(episode_sync) if episode_sync else None
     resolver = (
         None
         if in_place
@@ -462,6 +474,7 @@ def batch(
         output_resolver=resolver,
         overwrite=overwrite,
         options=options,
+        episode_sync_overrides=episode_sync_overrides,
         setup_factory=setup_match,
         on_progress=_emit_progress if progress_json else None,
     )

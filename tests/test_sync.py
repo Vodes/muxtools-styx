@@ -19,7 +19,7 @@ from muxtools.utils.types import VideoMeta
 from muxtools_styx import cli
 from muxtools_styx import mux as mux_module
 from muxtools_styx import sync as sync_module
-from muxtools_styx.batch import BatchValidationError, process_batch
+from muxtools_styx.batch import BatchPreflight, BatchValidationError, parse_episode_sync_overrides, process_batch
 from muxtools_styx.mux import execute_mux_plan, plan_mux
 from muxtools_styx.plan import MuxPlan, SyncPlan, TrackPlan, format_mux_plan
 from muxtools_styx.preview import MuxPreviewResult, render_mux_preview
@@ -855,3 +855,97 @@ def test_resolve_auto_sync_handles_timestamp_loader_exceptions() -> None:
         _load_timestamps=both_fail,
     )
     assert rejected.status == "rejected" and "video timestamps" in (rejected.reason or "")
+
+
+def test_batch_episode_sync_overrides_unblock_rejected_episode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert parse_episode_sync_overrides(["04:-1128", "s01e05:-500,-1001"]) == {
+        "04": (-1128, -1128),
+        "S01E05": (-500, -1001),
+    }
+    with pytest.raises(ValueError, match="expected EP:AUDIO_MS"):
+        parse_episode_sync_overrides(["04"])
+    with pytest.raises(ValueError, match="duplicate"):
+        parse_episode_sync_overrides(["04:-100", "04:-200"])
+
+    target_dir = tmp_path / "targets"
+    donor_dir = tmp_path / "donors"
+    target_dir.mkdir()
+    donor_dir.mkdir()
+    t1 = target_dir / "Show - 01.mkv"
+    t2 = target_dir / "Show - 02.mkv"
+    d1 = donor_dir / "Show - 01.mkv"
+    d2 = donor_dir / "Show - 02.mkv"
+    for p in (t1, t2, d1, d2):
+        p.touch()
+
+    def fake_parse(path: Path, *_a: Any, **_k: Any) -> ParsedFile:
+        resolved = Path(path).resolve()
+        tracks = [_Track(0, 0, TrackType.VIDEO, "und", "h264"), _Track(1, 0, TrackType.AUDIO, "jpn", "aac")]
+        if resolved in {d1.resolve(), d2.resolve()}:
+            tracks.append(_Track(2, 1, TrackType.AUDIO, "deu", "eac3"))
+            tracks.append(_Track(3, 0, TrackType.SUB, "deu", "ass"))
+        return _media(resolved, tracks)
+
+    def fake_measure(ref_file: Path, *_a: Any, **_k: Any) -> AudioCorrelation:
+        if ref_file.resolve() == t1.resolve():
+            return AudioCorrelation(1001.0, 1001.0, 28.0)
+        return AudioCorrelation(-1128.0, -1128.0, 30.0)  # -27.05f -> rejected by auto-sync
+
+    monkeypatch.setattr(ParsedFile, "from_file", fake_parse)
+    monkeypatch.setattr(sync_module, "measure_audio_offset", fake_measure)
+    monkeypatch.setattr(sync_module, "load_video_timestamps", lambda *_a: _cfr_timestamps())
+    monkeypatch.setattr(mux_module, "load_video_timestamps", lambda *_a: _cfr_timestamps())
+
+    # Without override, ep 02 is rejected.
+    code, out, err = _run_cli(
+        monkeypatch,
+        capsys,
+        [
+            "--json",
+            "batch",
+            str(target_dir),
+            "--donor-dir",
+            str(donor_dir),
+            "--dry-run",
+            "--fill-audio",
+            "--keep-subs-missing-languages",
+            "--auto-sync",
+            "--episode-sync=02:-1128,-1128",
+            "--out-dir",
+            str(tmp_path / "out"),
+        ],
+    )
+    assert code == 0 and err == ""
+    preflight = json.loads(out)
+    assert preflight["sync_failures"] == []
+    assert len(preflight["plans"]) == 2
+    ep1_plan, ep2_plan = preflight["plans"]
+    assert ep1_plan["sync"]["mode"] == "auto" and ep1_plan["sync"]["status"] == "matched"
+    assert ep2_plan["sync"]["mode"] == "manual" and ep2_plan["sync"]["applied_audio_ms"] == -1128
+    ep2_sub = next(t for t in ep2_plan["tracks"] if t["kind"] == "subtitle")
+    assert ep2_sub["sync_frames"] == -27 and ep2_sub["sync_ms"] == -1128
+
+    # Overriding a rejected episode to 0,0 disables auto-sync for that episode cleanly.
+    zero_preflight = process_batch(
+        target_dir,
+        donor_dir=donor_dir,
+        dry_run=True,
+        output_dir=tmp_path / "out",
+        options=MuxOptions(tracks=TrackOptions(fill_audio=True), sync=SyncOptions(auto_sync=True)),
+        episode_sync_overrides={"02": (0, 0)},
+    )
+    assert isinstance(zero_preflight, BatchPreflight) and zero_preflight.ok
+    assert zero_preflight.plans[1].sync is None
+
+    # Unmatched override key fails fast.
+    with pytest.raises(ValueError, match="did not match any episode"):
+        process_batch(
+            target_dir,
+            donor_dir=donor_dir,
+            dry_run=True,
+            output_dir=tmp_path / "out",
+            options=MuxOptions(tracks=TrackOptions(fill_audio=True), sync=SyncOptions(auto_sync=True)),
+            episode_sync_overrides={"99": (-1128, -1128)},
+        )

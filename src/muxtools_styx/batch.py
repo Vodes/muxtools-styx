@@ -8,7 +8,8 @@ and for callers that want to review all collisions before starting a batch.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -256,6 +257,67 @@ def _has_episode(path: Path) -> bool:
     return parse_episode_key(path) is not None
 
 
+def parse_episode_sync_overrides(specs: Sequence[str]) -> dict[str, tuple[int, int]]:
+    """Parse repeatable CLI ``EP:AUDIO_MS[,SUB_MS]`` per-episode sync override strings."""
+    parsed: dict[str, tuple[int, int]] = {}
+    for raw in specs:
+        text = raw.strip()
+        if ":" not in text:
+            raise ValueError(f"invalid --episode-sync '{raw}': expected EP:AUDIO_MS or EP:AUDIO_MS,SUB_MS")
+        ep_part, offset_part = text.split(":", 1)
+        key = ep_part.strip().upper()
+        if not key:
+            raise ValueError(f"invalid --episode-sync '{raw}': episode identifier cannot be empty")
+        pieces = [piece.strip() for piece in offset_part.split(",")]
+        if len(pieces) == 1:
+            try:
+                audio_ms = int(pieces[0])
+            except ValueError as err:
+                raise ValueError(f"invalid --episode-sync '{raw}': sync offset must be an integer (ms)") from err
+            sub_ms = audio_ms
+        elif len(pieces) == 2:
+            try:
+                audio_ms = int(pieces[0])
+                sub_ms = int(pieces[1])
+            except ValueError as err:
+                raise ValueError(f"invalid --episode-sync '{raw}': sync offsets must be integers (ms)") from err
+        else:
+            raise ValueError(f"invalid --episode-sync '{raw}': expected EP:AUDIO_MS or EP:AUDIO_MS,SUB_MS")
+        if key in parsed:
+            raise ValueError(f"duplicate --episode-sync override for episode '{ep_part.strip()}'")
+        parsed[key] = (audio_ms, sub_ms)
+    return parsed
+
+
+def _resolve_episode_sync_overrides(
+    matches: tuple[BatchMatch, ...],
+    overrides: Mapping[str, tuple[int, int]],
+    *,
+    episode_padding: int,
+) -> dict[Path, tuple[int, int]]:
+    resolved: dict[Path, tuple[int, int]] = {}
+    for raw_key, offset in overrides.items():
+        key = raw_key.strip().upper()
+        if not key:
+            raise ValueError("episode sync override key cannot be empty")
+        hits = [match for match in matches if match.episode.label().upper() == key]
+        if not hits:
+            hits = [match for match in matches if key in {format_episode(match.episode.number, episode_padding).upper(), str(match.episode.number)}]
+        if not hits:
+            raise ValueError(f"episode sync override '{raw_key}' did not match any episode in batch")
+        if len(hits) > 1:
+            labels = ", ".join(match.episode.label() for match in hits)
+            raise ValueError(
+                f"ambiguous episode sync override '{raw_key}' matched multiple episodes ({labels}); "
+                f"include the season (e.g. {hits[0].episode.label()})"
+            )
+        target = hits[0].target
+        if target in resolved:
+            raise ValueError(f"multiple episode sync overrides matched episode '{hits[0].episode.label()}'")
+        resolved[target] = offset
+    return resolved
+
+
 def process_batch(
     target_dir: str | Path,
     *,
@@ -276,6 +338,7 @@ def process_batch(
     output_resolver: Callable[[BatchMatch, ParsedFile, Selection], Path] | None = None,
     overwrite: bool = False,
     options: MuxOptions | None = None,
+    episode_sync_overrides: Mapping[str, tuple[int, int]] | None = None,
     setup_factory: Callable[[BatchMatch, Path], None] | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> BatchResult | BatchPreflight:
@@ -286,12 +349,14 @@ def process_batch(
     from muxtools import ParsedFile
 
     from .mux import _resolve_setup_tokens, can_edit_in_place, plan_mux, process_mux
-    from .selection import MuxOptions, select_tracks, validate_options
+    from .selection import MuxOptions, SyncOptions, select_tracks, validate_options
 
     if episode_padding < 2:
         raise ValueError("episode_padding must be at least 2")
     if in_place and donor_dir is not None:
         raise ValueError("in_place cannot be used with a donor directory")
+    if episode_sync_overrides and donor_dir is None:
+        raise ValueError("episode_sync_overrides require a donor directory")
     if not in_place and output_dir is not None and output_resolver is not None:
         warn("output_dir is ignored when output_resolver is provided.", process_batch)
     mux_options = options or MuxOptions()
@@ -316,7 +381,12 @@ def process_batch(
     if not preflight.ok:
         raise BatchValidationError(preflight)
 
+    resolved_overrides = (
+        _resolve_episode_sync_overrides(preflight.matches, episode_sync_overrides, episode_padding=episode_padding) if episode_sync_overrides else {}
+    )
+
     parsed_cache: dict[Path, tuple[ParsedFile, ParsedFile | None, Selection]] = {}
+    episode_options: dict[Path, MuxOptions] = {}
     outputs: list[Path] = []
     plans: list[MuxPlan] = []
     total_matches = len(preflight.matches)
@@ -334,13 +404,20 @@ def process_batch(
                     "donor": None if match.donor is None else str(match.donor),
                 }
             )
+        override = resolved_overrides.get(match.target)
+        match_options = (
+            replace(mux_options, sync=SyncOptions(audio_sync=override[0], sub_sync=override[1], auto_sync=False))
+            if override is not None
+            else mux_options
+        )
+        episode_options[match.target] = match_options
         target_info = ParsedFile.from_file(match.target, process_batch)
         donor_info = ParsedFile.from_file(match.donor, process_batch) if match.donor else None
         match_warnings: list[str] = []
         selection = select_tracks(
             target_info,
             donor_info,
-            mux_options,
+            match_options,
             target_supplemental_info=supplemental_info,
             donor_supplemental_info=donor_supplemental_info,
             warn_unused=False,
@@ -358,11 +435,11 @@ def process_batch(
         info = parse_filename(match.target)
         ep_str = format_episode(match.episode.number, episode_padding)
         resolved_show = show_name or info.title or match.target.stem
-        match_in_place = can_edit_in_place(mux_options, match.donor, output, match.target, allow_implicit_in_place=False)
+        match_in_place = can_edit_in_place(match_options, match.donor, output, match.target, allow_implicit_in_place=False)
         resolved_title: str | None = None
         if mkv_title is not None:
             resolved_title = _resolve_setup_tokens(mkv_title, show_name=resolved_show, episode=ep_str, clean=True) or None
-        elif not match_in_place or mux_options.transforms.fix_tags:
+        elif not match_in_place or match_options.transforms.fix_tags:
             resolved_title = _resolve_setup_tokens("$show$ - $ep$", show_name=resolved_show, episode=ep_str, clean=True) or None
 
         plan = plan_mux(
@@ -370,7 +447,7 @@ def process_batch(
             donor=match.donor,
             supplemental_info=supplemental_info,
             donor_supplemental_info=donor_supplemental_info,
-            options=mux_options,
+            options=match_options,
             outfile=output,
             show_name=resolved_show,
             episode=ep_str,
@@ -459,7 +536,7 @@ def process_batch(
             try:
                 result = process_mux(
                     plan.target,
-                    options=mux_options,
+                    options=episode_options.get(match.target, mux_options),
                     outfile=plan.output,
                     overwrite=overwrite,
                     _target_info=cached[0] if cached else None,
@@ -504,6 +581,7 @@ __all__ = [
     "BatchPreflight",
     "BatchResult",
     "BatchValidationError",
+    "parse_episode_sync_overrides",
     "preflight_batch",
     "process_batch",
 ]
