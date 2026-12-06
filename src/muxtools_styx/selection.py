@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from langcodes import Language
 from muxtools import ParsedFile, TrackInfo, TrackType, warn
 from muxtools.utils.language_util import standardize_tag
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .audio import choose_best_japanese
 
@@ -49,10 +50,28 @@ class TransformOptions:
     tpp: bool = False
 
 
-@dataclass(frozen=True)
-class SyncOptions:
+class SyncOptions(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     audio_sync: int = 0
     sub_sync: int = 0
+    auto_sync: bool = False
+    auto_sync_tolerance: float = Field(default=1.5, ge=0.0, allow_inf_nan=False)
+    auto_sync_min_score: float = Field(default=8.0, ge=0.0, allow_inf_nan=False)
+    extra_known_offsets: tuple[int, ...] = ()
+
+    @field_validator("extra_known_offsets")
+    @classmethod
+    def _validate_extra_known_offsets(cls, value: tuple[int, ...]) -> tuple[int, ...]:
+        if any(offset < 0 for offset in value):
+            raise ValueError("extra_known_offsets must be non-negative")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_sync_mode(self) -> SyncOptions:
+        if self.auto_sync and (self.audio_sync != 0 or self.sub_sync != 0):
+            raise ValueError("auto_sync cannot be combined with manual audio_sync or sub_sync")
+        return self
 
 
 @dataclass(frozen=True)
@@ -241,6 +260,7 @@ def validate_options(
         tracks.keep_non_english,
         options.sync.audio_sync != 0,
         options.sync.sub_sync != 0,
+        options.sync.auto_sync,
     )
     if donor is None and any(donor_required_flags):
         raise ValueError("the selected policy requires a donor file")
@@ -376,14 +396,16 @@ def select_tracks(
         raise ValueError("selection removed every audio track")
 
     if donor is not None:
-        if options.sync.audio_sync != 0 and not any(item.source_file == donor.source for item in audio):
-            message = "audio_sync was set, but no donor audio track was selected."
+        synced_source_file = target.source if policy.keep_video else donor.source
+        synced_label = "target" if policy.keep_video else "donor"
+        if options.sync.audio_sync != 0 and not any(item.source_file == synced_source_file for item in audio):
+            message = f"audio_sync was set, but no {synced_label} audio track was selected."
             if warnings_out is not None:
                 warnings_out.append(message)
             if warn_unused:
                 warn(message, select_tracks)
-        if options.sync.sub_sync != 0 and not any(item.source_file == donor.source for item in subtitles):
-            message = "sub_sync was set, but no donor subtitle track was selected."
+        if options.sync.sub_sync != 0 and not any(item.source_file == synced_source_file for item in subtitles):
+            message = f"sub_sync was set, but no {synced_label} subtitle track was selected."
             if warnings_out is not None:
                 warnings_out.append(message)
             if warn_unused:
@@ -391,6 +413,7 @@ def select_tracks(
         if (
             options.sync.audio_sync != 0
             and options.sync.sub_sync == 0
+            and not policy.keep_video
             and any((item.source_file, item.track.index) in fill_companion_keys for item in subtitles)
         ):
             message = "fill_audio imported donor companion subtitles while audio_sync is non-zero and sub_sync is 0."

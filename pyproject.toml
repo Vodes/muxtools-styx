@@ -15,6 +15,7 @@ readme = "README.md"
 license = "MPL-2.0"
 requires-python = ">=3.12"
 dependencies = [
+    "audio-offset-finder>=0.5.5",
     "cyclopts>=5.0.0",
     "muxtools>=0.5.0",
     "pydantic>=2.5.0",

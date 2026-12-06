@@ -62,6 +62,7 @@ class BatchPreflight(BaseModel):
     outputs: tuple[Path, ...] = ()
     output_collisions: tuple[Path, ...] = ()
     parse_failures: tuple[Path, ...] = ()
+    sync_failures: tuple[Path, ...] = ()
     plans: tuple[MuxPlan, ...] = ()
 
     @property
@@ -71,6 +72,7 @@ class BatchPreflight(BaseModel):
             self.ambiguous_targets
             or self.ambiguous_donors
             or self.output_collisions
+            or self.sync_failures
             or unskipped_parse_failures
             or (self.unmatched_targets and not self.skipped)
         )
@@ -88,6 +90,8 @@ class BatchPreflight(BaseModel):
             problems.append(f"unmatched targets: {', '.join(path.name for path in self.unmatched_targets)}")
         if self.output_collisions:
             problems.append(f"output collisions: {', '.join(str(path) for path in self.output_collisions)}")
+        if self.sync_failures:
+            problems.append(f"auto-sync rejected: {', '.join(path.name for path in self.sync_failures)}")
         return "; ".join(problems) or "batch preflight failed"
 
     def to_dict(self) -> dict[str, Any]:
@@ -367,7 +371,15 @@ def process_batch(
         plans.append(plan)
 
     collisions = _check_output_collisions(preflight.matches, outputs, overwrite=overwrite, options=mux_options)
-    preflight = preflight.model_copy(update={"outputs": tuple(outputs), "output_collisions": collisions, "plans": tuple(plans)})
+    sync_failures = tuple(plan.target for plan in plans if plan.sync is not None and plan.sync.status == "rejected")
+    preflight = preflight.model_copy(
+        update={
+            "outputs": tuple(outputs),
+            "output_collisions": collisions,
+            "sync_failures": sync_failures,
+            "plans": tuple(plans),
+        }
+    )
     if not preflight.ok:
         raise BatchValidationError(preflight)
     if dry_run:
@@ -414,19 +426,11 @@ def process_batch(
         try:
             result = process_mux(
                 plan.target,
-                donor=plan.donor,
-                supplemental_info=supplemental_info,
-                donor_supplemental_info=donor_supplemental_info,
                 options=mux_options,
                 outfile=plan.output,
                 overwrite=overwrite,
-                allow_implicit_in_place=False,
-                explicit_mkv_title=plan.mkv_title,
                 _target_info=cached[0] if cached else None,
-                _donor_info=cached[1] if cached else None,
-                _selection=cached[2] if cached else None,
                 _plan=plan,
-                _warn_options=False,
             )
         except Exception as error:
             if on_progress is not None:

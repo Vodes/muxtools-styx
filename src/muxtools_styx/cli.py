@@ -8,6 +8,7 @@ from typing import Annotated, Any
 
 from cyclopts import App, Parameter
 from muxtools import ParsedFile, Setup
+from pydantic import ValidationError
 
 from .batch import BatchMatch, BatchPreflight, BatchResult, BatchValidationError, process_batch
 from .inspect import format_inspection, inspect_file
@@ -22,13 +23,20 @@ from .mux import (
     resolve_output_template,
 )
 from .plan import format_mux_plan
+from .preview import SyncPreviewResult, render_sync_preview
 from .selection import MuxOptions, Selection, SyncOptions, TrackOptions, TransformOptions, validate_options
+from .sync import DEFAULT_FRAME_TOLERANCE, DEFAULT_MIN_STANDARD_SCORE, SyncRejectedError, format_sync_plan
 
 app = App(name="muxtools-styx")
 _JSON_MODE = False
 _DEFAULT_OUT_DIR = Path("premux")
 _DEFAULT_OUT_NAME = "$show$ - $ep$ (premux)"
 _DEFAULT_MKV_TITLE = "$show$ - $ep$"
+
+AutoSyncOpt = Annotated[bool, Parameter(help="Detect and snap sync automatically to known canonical frame offsets.")]
+AutoSyncToleranceOpt = Annotated[float, Parameter(help="Maximum deviation in frames allowed when snapping to a known offset.")]
+AutoSyncMinScoreOpt = Annotated[float, Parameter(help="Minimum audio correlation standard score required to accept auto-sync.")]
+AutoSyncOffsetOpt = Annotated[tuple[int, ...], Parameter(help="Additional non-negative canonical frame offsets to allow for auto-sync.")]
 
 
 def _configure_json_logging() -> None:
@@ -61,6 +69,10 @@ def _options(
     tpp: bool,
     audio_sync: int,
     sub_sync: int,
+    auto_sync: bool = False,
+    auto_sync_tolerance: float = DEFAULT_FRAME_TOLERANCE,
+    auto_sync_min_score: float = DEFAULT_MIN_STANDARD_SCORE,
+    auto_sync_offset: tuple[int, ...] = (),
     treat_enm_as_english: bool = True,
 ) -> MuxOptions:
     return MuxOptions(
@@ -84,7 +96,14 @@ def _options(
             normalize_track_names=normalize_track_names,
             tpp=tpp,
         ),
-        sync=SyncOptions(audio_sync, sub_sync),
+        sync=SyncOptions(
+            audio_sync=audio_sync,
+            sub_sync=sub_sync,
+            auto_sync=auto_sync,
+            auto_sync_tolerance=auto_sync_tolerance,
+            auto_sync_min_score=auto_sync_min_score,
+            extra_known_offsets=auto_sync_offset,
+        ),
         treat_enm_as_english=treat_enm_as_english,
     )
 
@@ -165,6 +184,10 @@ def mux(
     tpp: bool = False,
     audio_sync: int = 0,
     sub_sync: int = 0,
+    auto_sync: AutoSyncOpt = False,
+    auto_sync_tolerance: AutoSyncToleranceOpt = DEFAULT_FRAME_TOLERANCE,
+    auto_sync_min_score: AutoSyncMinScoreOpt = DEFAULT_MIN_STANDARD_SCORE,
+    auto_sync_offset: AutoSyncOffsetOpt = (),
     treat_enm_as_english: Annotated[bool, Parameter(help="Treat enm (Honorifics) tracks as English for selection and restyling.")] = True,
 ) -> None:
     """Mux one target, optionally retaining selected tracks from a donor."""
@@ -349,6 +372,10 @@ def batch(
     tpp: bool = False,
     audio_sync: int = 0,
     sub_sync: int = 0,
+    auto_sync: AutoSyncOpt = False,
+    auto_sync_tolerance: AutoSyncToleranceOpt = DEFAULT_FRAME_TOLERANCE,
+    auto_sync_min_score: AutoSyncMinScoreOpt = DEFAULT_MIN_STANDARD_SCORE,
+    auto_sync_offset: AutoSyncOffsetOpt = (),
     treat_enm_as_english: Annotated[bool, Parameter(help="Treat enm (Honorifics) tracks as English for selection and restyling.")] = True,
 ) -> None:
     """Preflight and sequentially process an episode directory."""
@@ -416,6 +443,76 @@ def batch(
     _emit(result.to_dict(), "\n".join(f"Output: {path.resolve()}" for path in result.outputs))
 
 
+@app.command(name="sync-preview")
+def sync_preview(
+    target: Path,
+    *,
+    donor: Path,
+    output: Annotated[Path, Parameter(name=["--output", "-o"])],
+    start: Annotated[float | None, Parameter(help="Start time in seconds for the preview window.")] = None,
+    duration: Annotated[float, Parameter(help="Duration in seconds of the preview clip (1-120).")] = 20.0,
+    audio_sync: int = 0,
+    sub_sync: int = 0,
+    auto_sync: AutoSyncOpt = False,
+    use_measured: Annotated[bool, Parameter(help="When --auto-sync rejects an offset, preview the raw measured offset instead of failing.")] = False,
+    auto_sync_tolerance: AutoSyncToleranceOpt = DEFAULT_FRAME_TOLERANCE,
+    auto_sync_min_score: AutoSyncMinScoreOpt = DEFAULT_MIN_STANDARD_SCORE,
+    auto_sync_offset: AutoSyncOffsetOpt = (),
+    keep_video: bool = False,
+    audio_track: Annotated[int | None, Parameter(help="Relative audio track index on the synced source.")] = None,
+    audio_language: Annotated[str | None, Parameter(help="Preferred audio language on the synced source.")] = None,
+    burn_subs: Annotated[bool, Parameter(help="Burn a subtitle track from the synced source into the preview video.")] = True,
+    sub_track: Annotated[int | None, Parameter(help="Relative subtitle track index on the synced source.")] = None,
+    sub_language: Annotated[str | None, Parameter(help="Preferred subtitle language on the synced source.")] = None,
+    height: Annotated[int, Parameter(help="Output video height in pixels (144-2160).")] = 720,
+    overwrite: bool = False,
+    treat_enm_as_english: Annotated[bool, Parameter(help="Treat enm (Honorifics) tracks as English when matching languages.")] = True,
+) -> None:
+    """Render a short browser-playable MP4 clip to visually verify audio and subtitle sync."""
+    sync_options = SyncOptions(
+        audio_sync=audio_sync,
+        sub_sync=sub_sync,
+        auto_sync=auto_sync,
+        auto_sync_tolerance=auto_sync_tolerance,
+        auto_sync_min_score=auto_sync_min_score,
+        extra_known_offsets=auto_sync_offset,
+    )
+    result = render_sync_preview(
+        target,
+        donor=donor,
+        output=output,
+        sync=sync_options,
+        start_seconds=start,
+        duration_seconds=duration,
+        use_measured=use_measured,
+        keep_video=keep_video,
+        audio_track=audio_track,
+        audio_language=audio_language,
+        burn_subs=burn_subs,
+        sub_track=sub_track,
+        sub_language=sub_language,
+        height=height,
+        overwrite=overwrite,
+        treat_enm_as_english=treat_enm_as_english,
+    )
+    _emit(result.to_dict(), _format_sync_preview(result))
+
+
+def _format_sync_preview(result: SyncPreviewResult) -> str:
+    lines = [
+        f"Preview: {result.output}",
+        f"Window: {result.start_seconds:.1f}s + {result.duration_seconds:.1f}s",
+        f"Audio: [{result.audio_source}] #{result.audio_track_index} ({result.audio_language}) sync={result.audio_sync_ms:+d}ms",
+    ]
+    if result.burned_subtitles and result.subtitle_track_index is not None:
+        lines.append(
+            f"Subtitles: [{result.subtitle_source}] #{result.subtitle_track_index} ({result.subtitle_language}) sync={result.sub_sync_ms:+d}ms (burned)"
+        )
+    if result.sync is not None:
+        lines.extend(format_sync_plan(result.sync))
+    return "\n".join(lines)
+
+
 def _format_preflight(preflight: BatchPreflight) -> str:
     lines = [f"Matches: {len(preflight.matches)}"]
     for idx, match in enumerate(preflight.matches):
@@ -424,13 +521,37 @@ def _format_preflight(preflight: BatchPreflight) -> str:
         plan_suffix = ""
         if idx < len(preflight.plans):
             plan = preflight.plans[idx]
-            plan_suffix = f" [{plan.mode}, {len(plan.tracks)} kept/{len(plan.dropped_tracks)} dropped]"
+            sync_part = ""
+            if plan.sync is not None:
+                if plan.sync.status == "matched":
+                    applied_ms = plan.sync.applied_audio_ms or plan.sync.applied_sub_ms
+                    sync_part = f", sync={plan.sync.applied_frames or 0:+d}f ({applied_ms:+d}ms)"
+                elif plan.sync.status == "rejected":
+                    measured = f" ({plan.sync.measured_frames:+.2f}f)" if plan.sync.measured_frames is not None else ""
+                    reason = f": {plan.sync.reason}" if plan.sync.reason else ""
+                    sync_part = f", sync=REJECTED{measured}{reason}"
+                elif plan.sync.status == "manual":
+                    sync_part = f", sync=A:{plan.sync.applied_audio_ms:+d}ms/S:{plan.sync.applied_sub_ms:+d}ms"
+            plan_suffix = f" [{plan.mode}, {len(plan.tracks)} kept/{len(plan.dropped_tracks)} dropped{sync_part}]"
         lines.append(f"  {match.episode}: {match.target.name}{donor}{output}{plan_suffix}")
+    if preflight.sync_failures:
+        lines.append("Sync failures: " + ", ".join(path.name for path in preflight.sync_failures))
     if preflight.skipped:
         lines.append("Skipped: " + ", ".join(path.name for path in preflight.skipped))
     if preflight.unused_donors:
         lines.append("Unused donors: " + ", ".join(path.name for path in preflight.unused_donors))
     return "\n".join(lines)
+
+
+def _format_cli_error(error: Exception) -> tuple[str, str]:
+    if isinstance(error, ValidationError):
+        messages: list[str] = []
+        for entry in error.errors():
+            msg = str(entry.get("msg", "")).removeprefix("Value error, ")
+            loc = ".".join(str(part) for part in entry.get("loc", ()))
+            messages.append(f"{loc}: {msg}" if loc and loc not in msg else msg)
+        return "ValueError", "; ".join(messages) or "invalid options"
+    return error.__class__.__name__, str(error)
 
 
 def main() -> None:
@@ -445,11 +566,16 @@ def main() -> None:
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except Exception as error:  # noqa: BLE001 - the CLI boundary emits stable errors.
+        code, message = _format_cli_error(error)
         if _JSON_MODE:
-            payload: dict[str, Any] = {"code": error.__class__.__name__, "message": str(error)}
+            payload: dict[str, Any] = {"code": code, "message": message}
             if isinstance(error, BatchValidationError):
                 payload["preflight"] = error.preflight.to_dict()
+            elif isinstance(error, SyncRejectedError):
+                payload["sync"] = error.sync_plan.to_dict()
             print(json.dumps({"error": payload}, ensure_ascii=False, separators=(",", ":")), file=sys.stderr)
         else:
-            print(f"error: {error}", file=sys.stderr)
+            if isinstance(error, BatchValidationError) and error.preflight.plans:
+                print(_format_preflight(error.preflight), file=sys.stderr)
+            print(f"error: {message}", file=sys.stderr)
         raise SystemExit(1) from None

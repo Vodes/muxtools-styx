@@ -19,6 +19,7 @@ from .selection import (
     matches_any_language,
     mkvmerge_track_id,
 )
+from .sync import SyncPlan, format_sync_plan
 
 TrackKind = Literal["video", "audio", "subtitle"]
 TrackSource = Literal["target", "donor"]
@@ -81,6 +82,7 @@ class MuxPlan(BaseModel):
     tracks: tuple[TrackPlan, ...] = ()
     dropped_tracks: tuple[TrackPlan, ...] = ()
     attachments: tuple[AttachmentPlan, ...] = ()
+    sync: SyncPlan | None = None
     warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -142,6 +144,7 @@ def build_mux_plan(
     show_name: str | None = None,
     target_supplemental_info: str | None = None,
     donor_supplemental_info: str | None = None,
+    sync_plan: SyncPlan | None = None,
     warnings: tuple[str, ...] = (),
 ) -> MuxPlan:
     all_selected = (*selection.video, *selection.audio, *selection.subtitles)
@@ -152,6 +155,15 @@ def build_mux_plan(
     )
     wanted_restyle = canonical_languages(options.transforms.restyle_languages) if options.transforms.restyle_subs else ()
     collected_warnings = list(warnings)
+    effective_sync = sync_plan
+    if effective_sync is None and mode == "remux" and donor is not None and (options.sync.audio_sync != 0 or options.sync.sub_sync != 0):
+        effective_sync = SyncPlan(
+            mode="manual",
+            status="manual",
+            synced_source="target" if options.tracks.keep_video else "donor",
+            applied_audio_ms=options.sync.audio_sync,
+            applied_sub_ms=options.sync.sub_sync,
+        )
 
     kept_plans: list[TrackPlan] = []
     restyle_keys: set[tuple[Path, int]] = set()
@@ -180,11 +192,11 @@ def build_mux_plan(
             final_title = orig_title
 
         sync_ms = 0
-        if mode == "remux" and source == "donor":
+        if mode == "remux" and effective_sync is not None and source == effective_sync.synced_source:
             if track.type == TrackType.AUDIO:
-                sync_ms = options.sync.audio_sync
+                sync_ms = effective_sync.applied_audio_ms
             elif track.type == TrackType.SUB:
-                sync_ms = options.sync.sub_sync
+                sync_ms = effective_sync.applied_sub_ms
 
         will_restyle = False
         restyle_skipped_reason: str | None = None
@@ -299,6 +311,7 @@ def build_mux_plan(
         tracks=tuple(kept_plans),
         dropped_tracks=tuple(dropped_plans),
         attachments=tuple(attachments),
+        sync=effective_sync,
         warnings=deduped_warnings,
     )
 
@@ -314,6 +327,8 @@ def format_mux_plan(plan: MuxPlan) -> str:
     lines.append(f"Output: {plan.output}{overwrite}")
     if plan.mkv_title is not None:
         lines.append(f"Title: {plan.mkv_title}")
+    if plan.sync is not None:
+        lines.extend(format_sync_plan(plan.sync))
     lines.append(f"Tracks ({len(plan.tracks)} kept, {len(plan.dropped_tracks)} dropped):")
     for idx, track in enumerate(plan.tracks):
         lang = track.final_language if track.original_language == track.final_language else f"{track.original_language}->{track.final_language}"
@@ -346,6 +361,7 @@ __all__ = [
     "AttachmentPlan",
     "MuxMode",
     "MuxPlan",
+    "SyncPlan",
     "TrackKind",
     "TrackPlan",
     "TrackSource",

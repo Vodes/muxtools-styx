@@ -1,0 +1,554 @@
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+from muxtools import AudioFormat, ParsedFile, TimeScale, TrackInfo, TrackType, get_executable, resolve_timesource_and_scale
+from muxtools.utils.log import logger as muxtools_logger
+from muxtools.utils.types import VideoMeta
+
+from muxtools_styx import cli
+from muxtools_styx import mux as mux_module
+from muxtools_styx import sync as sync_module
+from muxtools_styx.batch import BatchValidationError, process_batch
+from muxtools_styx.mux import execute_mux_plan, plan_mux
+from muxtools_styx.plan import MuxPlan, format_mux_plan
+from muxtools_styx.preview import SyncPreviewResult, render_sync_preview
+from muxtools_styx.selection import MuxOptions, SyncOptions, TrackOptions, validate_options
+from muxtools_styx.sync import (
+    AudioCorrelation,
+    SyncRejectedError,
+    match_known_offset,
+    resolve_auto_sync,
+    select_sync_audio_pair,
+)
+
+
+@dataclass
+class _Track:
+    index: int
+    relative_index: int
+    type: TrackType
+    language: str
+    codec_name: str = "aac"
+    title: str | None = None
+    is_default: bool = False
+    is_forced: bool = False
+    container_delay: int = 0
+    flag_hearing_impaired: bool | None = None
+    channels: int | None = None
+    disposition: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def sanitized_lang(self) -> Any:
+        return SimpleNamespace(to_tag=lambda: self.language)
+
+    @property
+    def raw_ffprobe(self) -> Any:
+        return SimpleNamespace(bit_rate="128000", disposition=self.disposition, channels=self.channels, channel_layout=None)
+
+    @property
+    def raw_mkvmerge(self) -> Any:
+        return SimpleNamespace(id=self.index, properties=SimpleNamespace(flag_hearing_impaired=self.flag_hearing_impaired))
+
+    def get_audio_format(self) -> AudioFormat | None:
+        return {"aac": AudioFormat.AAC, "eac3": AudioFormat.EAC3, "flac": AudioFormat.FLAC}.get(self.codec_name)
+
+
+def _media(source: Path, tracks: list[_Track]) -> ParsedFile:
+    return cast(
+        ParsedFile,
+        SimpleNamespace(
+            source=source.resolve(),
+            tracks=tracks,
+            container_info=SimpleNamespace(
+                raw_ffprobe=SimpleNamespace(duration="1440.0"),
+                raw_mkvmerge=SimpleNamespace(properties=SimpleNamespace(muxing_application="libebml")),
+            ),
+            raw_ffprobe=None,
+            raw_mkvmerge=SimpleNamespace(attachments=[]),
+            find_tracks=lambda *, type: [cast(TrackInfo, t) for t in tracks if t.type == type],
+        ),
+    )
+
+
+def _cfr_timestamps() -> Any:
+    return resolve_timesource_and_scale(Fraction(24000, 1001), TimeScale.MKV, allow_warn=False)
+
+
+def _vfr_30_then_24_timestamps() -> Any:
+    # First 24 frames are 30fps (1000 ticks @ 30000 timescale -> 33.333ms/frame -> 800ms for 24 frames),
+    # followed by 24fps (1250 ticks -> 41.667ms/frame).
+    pts: list[int] = []
+    cur = 0
+    for i in range(120):
+        pts.append(cur)
+        cur += 1000 if i < 24 else 1250
+    meta = VideoMeta(pts, Fraction(24, 1), Fraction(30000, 1), "vfr.mkv")
+    return resolve_timesource_and_scale(meta, allow_warn=False)
+
+
+def _run_cli(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str]) -> tuple[int, str, str]:
+    monkeypatch.setattr(muxtools_logger, "handlers", list(muxtools_logger.handlers))
+    monkeypatch.setattr(sys, "argv", ["muxtools-styx", *argv])
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    captured = capsys.readouterr()
+    assert isinstance(exc_info.value.code, int)
+    return exc_info.value.code, captured.out, captured.err
+
+
+def test_match_known_offset_cfr_positive_negative_and_zero() -> None:
+    ts = _cfr_timestamps()
+
+    pos = match_known_offset(1009.0, 28.5, ts)
+    assert pos.status == "matched"
+    assert pos.applied_frames == 24
+    assert pos.applied_ms == 1001
+    assert pos.nearest_known_frames == 24
+    assert pos.deviation_frames is not None and pos.deviation_frames < 0.25
+
+    neg = match_known_offset(-5072.0, 20.2, ts)
+    assert neg.status == "matched"
+    assert neg.applied_frames == -122
+    assert neg.applied_ms == -5088
+    assert neg.nearest_known_frames == -122
+
+    in_sync = match_known_offset(12.0, 31.0, ts)
+    assert in_sync.status == "matched"
+    assert in_sync.applied_frames == 0
+    assert in_sync.applied_ms == 0
+
+
+def test_match_known_offset_rejects_out_of_tolerance_low_score_and_non_finite() -> None:
+    ts = _cfr_timestamps()
+
+    unknown = match_known_offset(2784.0, 35.0, ts)
+    assert unknown.status == "rejected"
+    assert unknown.applied_frames is None
+    assert unknown.applied_ms is None
+    assert unknown.nearest_known_frames == 72
+    assert unknown.reason is not None and "tolerance" in unknown.reason
+
+    # 120 frames (~5005ms) is 2 frames away from 122 -> rejected at default 1.5-frame tolerance.
+    off_by_two = match_known_offset(-5005.0, 30.0, ts)
+    assert off_by_two.status == "rejected"
+    assert off_by_two.nearest_known_frames == -122
+
+    low_score = match_known_offset(1001.0, 4.2, ts)
+    assert low_score.status == "rejected"
+    assert low_score.reason is not None and "score" in low_score.reason
+
+    silent = match_known_offset(math.nan, 0.0, ts)
+    assert silent.status == "rejected"
+    assert silent.reason is not None and "non-finite" in silent.reason
+
+
+def test_match_known_offset_custom_and_ambiguity_guard() -> None:
+    ts = _cfr_timestamps()
+
+    matched = match_known_offset(-5005.0, 25.0, ts, extra_known_offsets=(120,))
+    assert matched.status == "matched"
+    assert matched.applied_frames == -120
+    assert matched.applied_ms == -5005
+
+    # Exactly halfway between -120 (-5005ms) and -122 (-5088ms) -> both are within 1.0 frame tolerance -> ambiguous.
+    ambiguous = match_known_offset(-5046.5, 25.0, ts, tolerance_frames=1.2, extra_known_offsets=(120,))
+    assert ambiguous.status == "rejected"
+    assert ambiguous.reason is not None and "ambiguous" in ambiguous.reason
+
+
+def test_vfr_timestamps_for_positive_and_negative_shifts(tmp_path: Path) -> None:
+    ref_file = tmp_path / "target.mkv"
+    donor_file = tmp_path / "donor.mkv"
+    ref_file.touch()
+    donor_file.touch()
+
+    ref_info = _media(ref_file, [_Track(0, 0, TrackType.VIDEO, "und", "h264"), _Track(1, 0, TrackType.AUDIO, "jpn", "aac")])
+    donor_info = _media(donor_file, [_Track(0, 0, TrackType.VIDEO, "und", "h264"), _Track(1, 0, TrackType.AUDIO, "jpn", "aac")])
+
+    vfr_ts = _vfr_30_then_24_timestamps()
+    cfr_ts = _cfr_timestamps()
+
+    # Positive shift: extra 24 frames are on reference video (VFR 30fps -> 800ms, not CFR 1001ms).
+    plan_pos = resolve_auto_sync(
+        ref_info,
+        donor_info,
+        synced_source="donor",
+        _measure=lambda *_a: AudioCorrelation(measured_ms=805.0, raw_pcm_ms=805.0, standard_score=24.0),
+        _load_timestamps=lambda parsed: vfr_ts if parsed.source == ref_info.source else cfr_ts,
+    )
+    assert plan_pos.status == "matched"
+    assert plan_pos.applied_frames == 24
+    assert plan_pos.applied_audio_ms == 800
+    assert plan_pos.applied_sub_ms == 800
+
+    # Negative shift: extra 24 frames are on donor video (VFR 30fps -> -800ms, not CFR -1001ms).
+    plan_neg = resolve_auto_sync(
+        ref_info,
+        donor_info,
+        synced_source="donor",
+        _measure=lambda *_a: AudioCorrelation(measured_ms=-805.0, raw_pcm_ms=-805.0, standard_score=24.0),
+        _load_timestamps=lambda parsed: cfr_ts if parsed.source == ref_info.source else vfr_ts,
+    )
+    assert plan_neg.status == "matched"
+    assert plan_neg.applied_frames == -24
+    assert plan_neg.applied_audio_ms == -800
+    assert plan_neg.applied_sub_ms == -800
+
+
+def test_select_sync_audio_pair_priority_commentary_and_fallbacks(tmp_path: Path) -> None:
+    target = tmp_path / "target.mkv"
+    donor = tmp_path / "donor.mkv"
+    target.touch()
+    donor.touch()
+
+    # Multi-audio donor where German is track 0 and Japanese is track 2 -> must pair Japanese!
+    t_info = _media(
+        target,
+        [
+            _Track(1, 0, TrackType.AUDIO, "jpn", title="Japanese Commentary", disposition={"comment": 1}),
+            _Track(2, 1, TrackType.AUDIO, "jpn", title="Japanese 2.0"),
+            _Track(3, 2, TrackType.AUDIO, "deu", title="German 2.0"),
+        ],
+    )
+    d_info = _media(
+        donor,
+        [
+            _Track(1, 0, TrackType.AUDIO, "deu", title="German 2.0"),
+            _Track(2, 1, TrackType.AUDIO, "eng", title="English 2.0"),
+            _Track(3, 2, TrackType.AUDIO, "jpn", title="Japanese 2.0"),
+        ],
+    )
+    pair = select_sync_audio_pair(t_info, d_info)
+    assert pair is not None
+    assert pair[0].index == 2 and pair[1].index == 3
+
+    # No shared language -> returns None.
+    no_match = select_sync_audio_pair(
+        _media(target, [_Track(1, 0, TrackType.AUDIO, "jpn")]),
+        _media(donor, [_Track(1, 0, TrackType.AUDIO, "deu")]),
+    )
+    assert no_match is None
+
+    # Single-track und fallback -> pairs cleanly.
+    und_pair = select_sync_audio_pair(
+        _media(target, [_Track(1, 0, TrackType.AUDIO, "und")]),
+        _media(donor, [_Track(1, 0, TrackType.AUDIO, "jpn")]),
+    )
+    assert und_pair is not None
+
+
+def test_validate_options_auto_sync_guards(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="requires a donor"):
+        validate_options(MuxOptions(sync=SyncOptions(auto_sync=True)), None)
+    with pytest.raises(ValueError, match="cannot be combined"):
+        SyncOptions(audio_sync=100, auto_sync=True)
+    with pytest.raises(ValueError, match="greater than or equal to 0"):
+        SyncOptions(auto_sync=True, auto_sync_tolerance=-0.5)
+    with pytest.raises(ValueError, match="finite"):
+        SyncOptions(auto_sync=True, auto_sync_min_score=math.nan)
+    with pytest.raises(ValueError, match="non-negative"):
+        SyncOptions(auto_sync=True, extra_known_offsets=(-24,))
+
+
+def test_plan_and_execution_lockstep_for_auto_sync_and_keep_video(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "Show - 01 [CR].mkv"
+    donor = tmp_path / "Show - 01 [AMZN].mkv"
+    target.touch()
+    donor.touch()
+
+    t_info = _media(
+        target,
+        [
+            _Track(0, 0, TrackType.VIDEO, "und", "h264"),
+            _Track(1, 0, TrackType.AUDIO, "jpn", "aac", channels=2),
+            _Track(2, 0, TrackType.SUB, "eng", "ass", title="English"),
+        ],
+    )
+    d_info = _media(
+        donor,
+        [
+            _Track(0, 0, TrackType.VIDEO, "und", "h264"),
+            _Track(1, 0, TrackType.AUDIO, "deu", "eac3", channels=2),
+            _Track(2, 1, TrackType.AUDIO, "jpn", "eac3", channels=2),
+            _Track(3, 0, TrackType.SUB, "deu", "ass", title="German Forced", is_forced=True),
+        ],
+    )
+    monkeypatch.setattr(ParsedFile, "from_file", lambda p, *_a, **_k: t_info if Path(p).resolve() == target.resolve() else d_info)
+    monkeypatch.setattr(sync_module, "measure_audio_offset", lambda *_a, **_k: AudioCorrelation(-5070.0, -5070.0, 22.0))
+    monkeypatch.setattr(sync_module, "load_video_timestamps", lambda *_a: _cfr_timestamps())
+
+    opts = MuxOptions(tracks=TrackOptions(fill_audio=True), sync=SyncOptions(auto_sync=True))
+    plan = plan_mux(target, donor=donor, options=opts, out_dir=tmp_path / "out", show_name="Show", episode="01")
+    assert plan.sync is not None
+    assert plan.sync.status == "matched"
+    assert plan.sync.synced_source == "donor"
+    assert plan.sync.applied_frames == -122
+    assert plan.sync.applied_audio_ms == -5088
+    assert plan.sync.applied_sub_ms == -5088
+    donor_tracks = [t for t in plan.tracks if t.source == "donor"]
+    assert donor_tracks and all(t.sync_ms == -5088 for t in donor_tracks)
+    assert all(t.sync_ms == 0 for t in plan.tracks if t.source == "target")
+    assert "Crunchyroll Amazon intro" in format_mux_plan(plan)
+
+    # With keep_video=True, synced_source flips to "target" so target audio/subs align with donor video
+    # for both auto-sync AND manual sync.
+    kv_opts = MuxOptions(tracks=TrackOptions(keep_video=True), sync=SyncOptions(auto_sync=True))
+    kv_plan = plan_mux(target, donor=donor, options=kv_opts, out_dir=tmp_path / "out", show_name="Show", episode="01")
+    assert kv_plan.sync is not None
+    assert kv_plan.sync.synced_source == "target"
+    assert all(t.sync_ms == -5088 for t in kv_plan.tracks if t.source == "target" and t.kind != "video")
+
+    kv_manual_opts = MuxOptions(tracks=TrackOptions(keep_video=True), sync=SyncOptions(audio_sync=-1001, sub_sync=-1001))
+    kv_manual_plan = plan_mux(target, donor=donor, options=kv_manual_opts, out_dir=tmp_path / "out", show_name="Show", episode="01")
+    assert kv_manual_plan.sync is not None
+    assert kv_manual_plan.sync.mode == "manual"
+    assert kv_manual_plan.sync.synced_source == "target"
+    assert all(t.sync_ms == -1001 for t in kv_manual_plan.tracks if t.source == "target" and t.kind != "video")
+    assert not kv_manual_plan.warnings
+
+    # Rejected sync returns full diagnostics in plan_mux, but execute_mux_plan fails before muxing.
+    monkeypatch.setattr(sync_module, "measure_audio_offset", lambda *_a, **_k: AudioCorrelation(2784.0, 2784.0, 25.0))
+    rejected_plan = plan_mux(target, donor=donor, options=opts, out_dir=tmp_path / "out", show_name="Show", episode="01")
+    assert rejected_plan.sync is not None and rejected_plan.sync.status == "rejected"
+    assert any("Auto-sync rejected" in w for w in rejected_plan.warnings)
+    monkeypatch.setattr(mux_module, "mux", lambda *_a, **_k: pytest.fail("mux() must not run on rejected auto-sync"))
+    with pytest.raises(SyncRejectedError):
+        execute_mux_plan(rejected_plan, opts)
+
+
+def test_batch_preflight_collects_all_sync_diagnostics_and_blocks_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target_dir = tmp_path / "targets"
+    donor_dir = tmp_path / "donors"
+    target_dir.mkdir()
+    donor_dir.mkdir()
+    t1 = target_dir / "Show - 01.mkv"
+    t2 = target_dir / "Show - 02.mkv"
+    d1 = donor_dir / "Show - 01.mkv"
+    d2 = donor_dir / "Show - 02.mkv"
+    for p in (t1, t2, d1, d2):
+        p.touch()
+
+    def fake_parse(path: Path, *_a: Any, **_k: Any) -> ParsedFile:
+        resolved = Path(path).resolve()
+        tracks = [
+            _Track(0, 0, TrackType.VIDEO, "und", "h264"),
+            _Track(1, 0, TrackType.AUDIO, "jpn", "aac"),
+        ]
+        if resolved in {d1.resolve(), d2.resolve()}:
+            tracks.append(_Track(2, 1, TrackType.AUDIO, "deu", "eac3"))
+        return _media(resolved, tracks)
+
+    def fake_measure(ref_file: Path, *_a: Any, **_k: Any) -> AudioCorrelation:
+        if ref_file.resolve() == t1.resolve():
+            return AudioCorrelation(1005.0, 1005.0, 28.0)
+        return AudioCorrelation(2784.0, 2784.0, 25.0)
+
+    monkeypatch.setattr(ParsedFile, "from_file", fake_parse)
+    monkeypatch.setattr(sync_module, "measure_audio_offset", fake_measure)
+    monkeypatch.setattr(sync_module, "load_video_timestamps", lambda *_a: _cfr_timestamps())
+    monkeypatch.setattr(mux_module, "mux", lambda *_a, **_k: pytest.fail("mux() must not run when any episode fails auto-sync"))
+
+    opts = MuxOptions(tracks=TrackOptions(fill_audio=True), sync=SyncOptions(auto_sync=True))
+    with pytest.raises(BatchValidationError) as exc_info:
+        process_batch(target_dir, donor_dir=donor_dir, dry_run=False, output_dir=tmp_path / "out", options=opts)
+    preflight = exc_info.value.preflight
+    assert preflight.sync_failures == (t2.resolve(),)
+    assert len(preflight.plans) == 2
+    assert preflight.plans[0].sync is not None and preflight.plans[0].sync.status == "matched"
+    assert preflight.plans[1].sync is not None and preflight.plans[1].sync.status == "rejected"
+
+    # CLI --json batch --dry-run embeds full preflight with both plans inside structured error payload.
+    code, out, err = _run_cli(
+        monkeypatch,
+        capsys,
+        [
+            "--json",
+            "batch",
+            str(target_dir),
+            "--donor-dir",
+            str(donor_dir),
+            "--dry-run",
+            "--fill-audio",
+            "--auto-sync",
+            "--out-dir",
+            str(tmp_path / "out"),
+        ],
+    )
+    assert code == 1 and out == ""
+    payload = json.loads(err.strip().splitlines()[-1])
+    assert payload["error"]["code"] == "BatchValidationError"
+    assert len(payload["error"]["preflight"]["plans"]) == 2
+    assert payload["error"]["preflight"]["sync_failures"] == [str(t2.resolve())]
+
+
+def _make_synthetic_mkv(path: Path, *, lead_in_seconds: float, include_german: bool, ass_path: Path | None = None) -> None:
+    ffmpeg = get_executable("ffmpeg")
+    mkvmerge = get_executable("mkvmerge")
+    raw_mp4 = path.with_suffix(".tmp.mp4")
+
+    # Deterministic broadband audio (sum of chirps + pulses) so MFCC correlation has a sharp, unambiguous peak.
+    expr = (
+        "0.25*sin(2*PI*(220+180*t)*t)"
+        "+0.20*sin(2*PI*(550+90*sin(3*t))*t)"
+        "+0.20*sin(2*PI*1100*t)*(gt(mod(t,0.7),0.35))"
+        "+0.15*sin(2*PI*1750*t)*(lt(mod(t,1.1),0.45))"
+    )
+    total_dur = 12.0 + lead_in_seconds
+    if lead_in_seconds > 0.0:
+        audio_filter = (
+            f"aevalsrc=0:s=48000:c=stereo:d={lead_in_seconds:.6f}[sil];"
+            f"aevalsrc='{expr}':s=48000:c=stereo:d=12.0[main];"
+            "[sil][main]concat=n=2:v=0:a=1[aout]"
+        )
+    else:
+        audio_filter = f"aevalsrc='{expr}':s=48000:c=stereo:d=12.0[aout]"
+
+    ff_cmd = [
+        ffmpeg,
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc=duration={total_dur:.6f}:size=320x180:rate=24000/1001",
+        "-filter_complex",
+        audio_filter,
+        "-map",
+        "0:v:0",
+        "-map",
+        "[aout]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        str(raw_mp4),
+    ]
+    subprocess.run(ff_cmd, check=True, capture_output=True)
+
+    mkv_cmd = [mkvmerge, "-o", str(path), "--language", "1:jpn", str(raw_mp4)]
+    if include_german:
+        de_wav = path.with_suffix(".de.aac")
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency=440:sample_rate=48000:duration={total_dur:.6f}",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                str(de_wav),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        # Put German track BEFORE Japanese track to verify language pairing end-to-end!
+        mkv_cmd = [
+            mkvmerge,
+            "-o",
+            str(path),
+            "--video-tracks",
+            "0",
+            "--no-audio",
+            str(raw_mp4),
+            "--language",
+            "0:deu",
+            str(de_wav),
+            "--no-video",
+            "--language",
+            "1:jpn",
+            str(raw_mp4),
+        ]
+    if ass_path is not None:
+        mkv_cmd.extend(("--language", "0:deu", str(ass_path)))
+    proc = subprocess.run(mkv_cmd, capture_output=True, text=True, check=False)
+    assert proc.returncode in (0, 1), proc.stderr or proc.stdout
+    raw_mp4.unlink(missing_ok=True)
+    path.with_suffix(".de.aac").unlink(missing_ok=True)
+
+
+def test_end_to_end_auto_sync_mux_and_preview(tmp_path: Path) -> None:
+    target = tmp_path / "Show - 01 [CR].mkv"
+    donor = tmp_path / "Show - 01 [NF].mkv"
+    ass_file = tmp_path / "de.ass"
+    ass_file.write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 180\n\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,18,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:02.00,0:00:09.00,Default,,0,0,0,,Sync test line\n",
+        encoding="utf-8",
+    )
+
+    _make_synthetic_mkv(target, lead_in_seconds=0.0, include_german=False)
+    # Donor has 24-frame (1.001s) lead-in, German track before Japanese track, plus German ASS subtitles.
+    _make_synthetic_mkv(donor, lead_in_seconds=24 * 1001 / 24000, include_german=True, ass_path=ass_file)
+
+    opts = MuxOptions(
+        tracks=TrackOptions(fill_audio=True, keep_subs_missing_languages=True),
+        sync=SyncOptions(auto_sync=True),
+    )
+    out_mkv = tmp_path / "muxed" / "Show - 01.mkv"
+    plan = plan_mux(target, donor=donor, options=opts, outfile=out_mkv)
+    assert isinstance(plan, MuxPlan)
+    assert plan.sync is not None
+    assert plan.sync.status == "matched"
+    assert plan.sync.applied_frames == -24
+    assert plan.sync.applied_audio_ms == -1001
+    assert plan.sync.applied_sub_ms == -1001
+    assert plan.sync.reference_audio_language == "ja"
+    assert plan.sync.synced_audio_language == "ja"
+    assert not out_mkv.exists()
+
+    produced = execute_mux_plan(plan, opts)
+    assert produced == out_mkv.resolve() and produced.is_file()
+
+    preview_mp4 = tmp_path / "preview.mp4"
+    preview = render_sync_preview(
+        target,
+        donor=donor,
+        output=preview_mp4,
+        sync=SyncOptions(auto_sync=True),
+        start_seconds=2.0,
+        duration_seconds=5.0,
+        audio_language="de",
+        burn_subs=True,
+        height=360,
+    )
+    assert isinstance(preview, SyncPreviewResult)
+    assert preview.output == preview_mp4.resolve() and preview_mp4.is_file()
+    assert preview.audio_sync_ms == -1001
+    assert preview.sub_sync_ms == -1001
+    assert preview.burned_subtitles is True
+
+    probed = ParsedFile.from_file(preview_mp4)
+    v_tracks = probed.find_tracks(type=TrackType.VIDEO)
+    a_tracks = probed.find_tracks(type=TrackType.AUDIO)
+    assert len(v_tracks) == 1 and v_tracks[0].codec_name == "h264"
+    assert v_tracks[0].raw_ffprobe.pix_fmt == "yuv420p"
+    assert len(a_tracks) == 1 and a_tracks[0].codec_name == "aac"

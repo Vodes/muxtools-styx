@@ -18,6 +18,7 @@ from .selection import (
     select_tracks,
 )
 from .subtitles import transform_planned_subtitles
+from .sync import SyncRejectedError, resolve_sync_plan
 
 _UNRESOLVED_TOKEN_RE = re.compile(r"\$[A-Za-z0-9_]+\$")
 
@@ -216,7 +217,7 @@ def can_edit_in_place(
             tracks.remove_unnecessary,
         )
     )
-    has_sync = options.sync.audio_sync != 0 or options.sync.sub_sync != 0
+    has_sync = options.sync.audio_sync != 0 or options.sync.sub_sync != 0 or options.sync.auto_sync
     resolved_target = target.expanduser().resolve()
     output_is_target = (outfile is None and allow_implicit_in_place) or (outfile is not None and outfile.expanduser().resolve() == resolved_target)
     return metadata_only and donor is None and not has_track_policy and not transforms.restyle_subs and not has_sync and output_is_target
@@ -354,6 +355,21 @@ def _prepare_mux_plan(
         show_name=show_name,
         episode=episode,
     )
+    synced_file = target if options.tracks.keep_video else donor
+    has_synced_audio = synced_file is not None and any(item.source_file == synced_file for item in selection.audio)
+    has_synced_subs = synced_file is not None and any(item.source_file == synced_file for item in selection.subtitles)
+    sync_plan = resolve_sync_plan(
+        target_info,
+        donor_info,
+        options.sync,
+        keep_video=options.tracks.keep_video,
+        apply_to_audio=has_synced_audio,
+        apply_to_subs=has_synced_subs,
+        treat_enm_as_english=options.treat_enm_as_english,
+    )
+    if sync_plan is not None and sync_plan.status == "rejected":
+        warnings.append(f"Auto-sync rejected: {sync_plan.reason or 'offset did not match a known canonical shift'}")
+
     plan = build_mux_plan(
         mode="remux",
         target=target,
@@ -369,6 +385,7 @@ def _prepare_mux_plan(
         show_name=show_name,
         target_supplemental_info=supplemental_info,
         donor_supplemental_info=donor_supplemental_info,
+        sync_plan=sync_plan,
         warnings=tuple(warnings),
     )
     return plan, target_info, donor_info, selection
@@ -431,6 +448,8 @@ def execute_mux_plan(
 ) -> Path:
     """Execute a previously built ``MuxPlan``."""
     options = options or MuxOptions()
+    if plan.sync is not None and plan.sync.status == "rejected":
+        raise SyncRejectedError(plan.sync)
     if plan.mode == "in_place":
         return edit_metadata_in_place(
             plan.target,
@@ -460,6 +479,14 @@ def execute_mux_plan(
     if replace_output:
         return result.replace(resolved_outfile)
     return result
+
+
+def _muxing_application(target_info: ParsedFile | None) -> str | None:
+    if target_info is None:
+        return None
+    container_info = getattr(target_info, "container_info", None)
+    container = getattr(container_info, "raw_mkvmerge", None)
+    return container.properties.muxing_application if container and container.properties else None
 
 
 def process_mux(
@@ -503,9 +530,5 @@ def process_mux(
             _warn_options=_warn_options,
             _emit_tpp_warning=True,
         )
-    muxing_application: str | None = None
-    if plan.mode == "in_place" and target_info is not None:
-        container_info = getattr(target_info, "container_info", None)
-        container = getattr(container_info, "raw_mkvmerge", None)
-        muxing_application = container.properties.muxing_application if container and container.properties else None
+    muxing_application = _muxing_application(target_info) if plan.mode == "in_place" else None
     return execute_mux_plan(plan, options, overwrite=overwrite, muxing_application=muxing_application)
