@@ -1,55 +1,62 @@
 # muxtools-styx
 
-`muxtools-styx` is a small, local-only policy layer for [muxtools](https://github.com/Jaded-Encoding-Thaumaturgy/muxtools). It can clean up one mux, combine a new target with selected tracks from a donor, inspect media and parsed filename metadata, or preflight and process an episode directory sequentially.
+The Python muxing CLI and library behind Styx, built on top of [muxtools](https://github.com/Jaded-Encoding-Thaumaturgy/muxtools).
 
-Python 3.12 or newer and MKVToolNix/FFmpeg are required. Binary wheels are published for Linux x86_64/ARM64, Windows x86_64/ARM64, and macOS ARM64.
+It handles cleaning up single MKVs, combining a new release with audio/subtitle tracks from a donor file, auto-syncing shifted releases, rendering short preview clips, inspecting media and parsed filenames, and batch-processing episode folders.
+
+Requires Python 3.12+ along with MKVToolNix and FFmpeg (either on `PATH` or managed via `muxtools binaries`).
+Prebuilt wheels are published for Linux x86_64/ARM64, Windows x86_64/ARM64, and macOS ARM64.
+
+## Target vs. Donor
+
+When combining two releases of the same episode:
+
+- **Target**: the base (usually newer) file you're building the output from — its video, chapters, and tracks are kept by default.
+- **Donor**: an optional second (usually older/original) file that donates selected tracks into the target — for example, pulling a dub or missing subtitles from an older release into a new one.
+
+Sync offsets are applied to whichever side isn't providing the video (normally the donor, or the target when `--keep-video` is set).
 
 ## CLI
 
+The CLI is installed as `muxtools-styx`, with `mt-styx` and `mts` as shorthands. Run `--help` on any command for the full list of options.
+
 ```console
 muxtools-styx mux target.mkv -o finished.mkv
-muxtools-styx mux target.mkv --donor previous.mkv --fill-audio --keep-subs-missing-languages
+muxtools-styx mux target.mkv --donor previous.mkv --fill-audio --keep-subs-missing-languages --auto-sync
 muxtools-styx batch downloads/ --donor-dir previous/ --out-dir muxed --dry-run
-muxtools-styx batch downloads/ --donor-dir previous/ --donor-season 2 --out-dir muxed --dry-run
+muxtools-styx preview target.mkv --donor previous.mkv --fill-audio --auto-sync -o preview.mp4
 muxtools-styx --json inspect '[Group] Show - 03 [1080p CR].mkv'
 ```
 
-The important source-policy flags are:
+### Main track & cleanup flags
 
-- `--keep-video`: use donor video instead of target video.
-- `--keep-audio`: append every donor audio track.
-- `--fill-audio`: append donor audio languages absent from the target, plus matching forced/sign, CC, SDH, and dubtitle companion tracks. It cannot be combined with `--keep-audio`.
-- `--keep-subs`: append every donor subtitle.
-- `--keep-subs-missing-languages`: append donor subtitle languages absent from the target.
+- `--keep-video`: use the donor's video track instead of the target's.
+- `--keep-audio`: append all donor audio tracks.
+- `--fill-audio`: append donor audio languages missing from the target, along with matching forced/signs, CC, SDH, and dubtitle tracks (cannot be combined with `--keep-audio`).
+- `--keep-subs`: append all donor subtitles.
+- `--keep-subs-missing-languages`: append donor subtitle languages missing from the target.
 - `--keep-non-english`: append non-English donor subtitles.
-- `--prefer-donor-sub-language`: replace target full subtitles of the given language(s) with donor ones when the donor has them.
-- `--discard-new-subs`: remove target subtitles before donor subtitle policy is applied.
-- `--best-audio`: retain one Japanese candidate using the deliberately narrow web-audio preference documented in the source.
-- `--remove-unnecessary`: retain only configured audio/subtitle languages.
+- `--prefer-donor-sub-language`: replace target full subtitles for the given language(s) with the donor's when available.
+- `--discard-new-subs`: drop target subtitles before applying donor subtitle flags.
+- `--best-audio`: keep a single Japanese audio track using a simple web-audio quality preference.
+- `--remove-unnecessary`: drop audio/subtitle languages outside the configured keep list.
 
-`--audio-sync` and `--sub-sync` are independent donor offsets in milliseconds. `--restyle-subs` applies the Styx Gandhi-family cleanup to selected ASS tracks. `--fix-tags` repairs technical metadata and flags; `--normalize-track-names` separately normalizes user-facing audio/subtitle titles. `--tpp` is currently a documented no-op and emits one warning. `enm` (Honorifics) tracks are treated as English by default for selection and restyling; pass `--no-treat-enm-as-english` to opt out.
+### Sync, restyling, and metadata
 
-A donor-free `mux` using only `--fix-tags`, `--normalize-track-names`, or both edits an MKV in place with `mkvpropedit` when `-o` points to the input file or when `-o`, `--out-dir`, and `--out-name` are all omitted. Any other policy, or any explicit output location, uses the normal remux path.
-
-`--supplemental-info TEXT` supplies extra target filename metadata for source provenance when the filename itself has no recognized service. `--donor-supplemental-info TEXT` does the same for a donor. A recognized source in the actual filename takes precedence.
-
-For `mux` and `batch`, numeric episode identifiers use at least two digits in output filenames and MKV titles (`01`, `02`, …).
-Use `--episode-padding 3` for `001`, `002`, …; larger episode numbers are never truncated. This also applies to `--episode` overrides.
-
-Temporary muxtools work directories are removed after a successful mux. Pass `--no-clean-work-dirs` to retain extracted and transformed files for inspection.
-
-In JSON mode normal diagnostics are written to stderr. Successful mux and batch results are stable, small objects suitable for Styx-Downloader:
-
-```json
-{"output":"/absolute/path/to/result.mkv"}
-```
-
-Styx-Downloader should resolve its own `%...%` metadata before invocation and may leave muxtools `$...$` tokens in `--out-name`.
-The deferred `$crc32$` token is rejected because its final filename cannot be collision-checked during preflight.
+- **Syncing**: pass `--auto-sync` to measure the audio offset via MFCC correlation and snap it to known frame shifts (1s/2s/etc. lead-ins, Crunchyroll intros), or pass manual `--audio-sync` / `--sub-sync` offsets in milliseconds.
+- **Restyling & tags**: `--restyle-subs` runs the Styx Gandhi-family ASS cleanup on selected subtitles. `--fix-tags` repairs technical track flags/metadata, and `--normalize-track-names` cleans up track titles.
+  `enm` (Honorifics) tracks are treated as English by default; pass `--no-treat-enm-as-english` to turn that off.
+- **In-place edits**: a single-file `mux` that only uses `--fix-tags` and/or `--normalize-track-names` edits the MKV in place with `mkvpropedit` when no separate output path is specified.
+- **Metadata & naming**: `--supplemental-info` / `--donor-supplemental-info` let you pass extra release tags when the filename itself doesn't include a recognizable streaming service.
+  Numeric episode numbers are zero-padded to at least 2 digits (`--episode-padding 3` for 3 digits) and never truncated.
+- **Batch matching**: `batch` pairs target and donor folders by season/episode, runs a full preflight before muxing anything, and processes matched episodes sequentially.
+  Use `--donor-season` if donor filenames have a missing or different season (`0` for specials), and `--episode-offset` if episode numbering is shifted.
+- **Work dirs & JSON**: muxtools work directories are cleaned up after a successful mux unless you pass `--no-clean-work-dirs`.
+  With `--json`, diagnostics go to stderr and stdout emits a single JSON payload (dry-run plans, `{"output": "..."}`, or batch results). The deferred `$crc32$` token isn't allowed in `--out-name` since filenames are collision-checked during preflight.
 
 ## Python API
 
-The caller owns the active `muxtools.Setup`; the operation owns inspection, selection, transformations, and the final mux.
+Create your `muxtools.Setup` as usual and pass it implicitly to `process_mux` (or `plan_mux` / `execute_mux_plan` if you want to inspect the plan first):
 
 ```python
 from pathlib import Path
@@ -71,30 +78,19 @@ output = process_mux(
 )
 ```
 
-Batch matching uses normalized season/episode keys, applies offsets to the donor side, rejects duplicates and unsafe episode ranges, completes preflight before muxing, and runs accepted files sequentially because `muxtools.Setup` is process-wide state.
-
-Use `--donor-season 2` when donor filenames omit or use a different season, such as `Show 2 E01.mkv` paired with `Show.S02E01.mkv`.
-It overrides the season for every donor file during matching, can be combined with `--episode-offset`, and accepts `0` for specials.
-The Python batch functions accept the same override as `donor_season=2`.
-`process_batch` also accepts `episode_padding=3` for the MKV titles produced by its default setup.
+Batch functions (`plan_batch`, `process_batch`) accept the same options, plus `donor_season`, `episode_offset`, and `episode_padding`.
 
 ## Development
 
-Clone with submodules, or initialize them before building:
+Clone with submodules (Anitomy lives under `subprojects/anitomy` and is bound via nanobind) and full Git history for `versioningit`:
 
 ```console
 git submodule update --init --recursive
 uv sync
+uv run muxtools binaries sync
 uv run ruff format
 uv run ruff check .
 uv run pyrefly check
 uv run pytest
 uv build
 ```
-
-Versions come from Git tags using the same `versioningit` scheme as muxtools: a clean `v0.3.0` tag builds as `0.3.0`,
-subsequent commits as `0.4.0.devN+gHASH`, and dirty builds add `.dirty` (or use `0.4.0+dirty` at the tag).
-Clone with full history for version detection. Builds without Git metadata or sdist metadata fall back to `0.0.0+unknown`.
-The generated `muxtools_styx._version` module exposes `__version__` and `__version_tuple__`, also available from `muxtools_styx`.
-
-Anitomy is a pinned Git submodule under `subprojects/anitomy` and is bound directly through nanobind. The binding preserves ordered elements, duplicates, UTF-8 values, and byte positions; Styx-specific interpretation remains in Python.
